@@ -311,6 +311,71 @@ fn mem_mapper_unmap_rejects_live_rmapi_dma_overlap_and_allows_sparse_mapper_rang
 }
 
 #[test]
+fn mem_mapper_only_successful_maps_keep_video_memory_out_of_eviction() {
+    const VIDEO: u32 = 0x3e02;
+    let mut f = MapperFixture::new();
+    let phys = f.phys(PHYS);
+    let grant = |handle, offset| memory::Object {
+        handle,
+        backing: Backing::Video {
+            offset,
+            bytes: 0x4000,
+            page: 0x1000,
+            pte_kind: 6,
+            scatter_id: 0,
+        },
+        ..phys
+    };
+    let video = grant(VIDEO, 0x1000_0000);
+    let memory = &mut f.node.classes.memory;
+    memory.insert(video).unwrap();
+    memory.enable_eviction_tracking();
+    memory.track_video(f.client, VIDEO, &[0; memory::PARAMS], true);
+    let victim = |f: &mut MapperFixture| {
+        f.node
+            .classes
+            .memory
+            .select_eviction_victim(&f.engine, GPU, |_| false)
+            .unwrap()
+    };
+    assert_eq!(victim(&mut f), Some(video));
+
+    for confirmed in [true, false] {
+        let pin = f.admit(f.client, DMA, VA, VIDEO).unwrap();
+        assert_eq!(victim(&mut f), None);
+        let result = f.node.complete_mem_mapper_dma_map(
+            &mut f.os,
+            &mut f.engine,
+            pin,
+            false,
+            Err((status::TIMEOUT, 0x1000, confirmed)),
+        );
+        assert_eq!(result, Err(status::TIMEOUT.0));
+        if !confirmed {
+            assert_eq!(victim(&mut f), None);
+            f.recover(GPU, false);
+        }
+        assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+        assert_eq!(victim(&mut f), Some(video), "rollback restored eligibility");
+    }
+
+    let other = grant(VIDEO + 1, 0x2000_0000);
+    let memory = &mut f.node.classes.memory;
+    memory.insert(other).unwrap();
+    memory.track_video(f.client, other.handle, &[0; memory::PARAMS], true);
+    let pin = f.admit(f.client, DMA, VA, VIDEO).unwrap();
+    assert_eq!(
+        f.node.complete_mem_mapper_dma_map(&mut f.os, &mut f.engine, pin, false, Ok(())),
+        Ok(true)
+    );
+    assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+    assert_eq!(victim(&mut f), Some(other), "only the mapped grant must stay put");
+    f.node.classes.memory.touch_object(f.client, VIDEO);
+    f.node.classes.memory.touch_object(f.client, other.handle);
+    assert_eq!(victim(&mut f), Some(other), "a later use must not restore eligibility");
+}
+
+#[test]
 fn mem_mapper_admission_rejects_orphan_quarantined_ranges() {
     let mut f = MapperFixture::new();
     f.node

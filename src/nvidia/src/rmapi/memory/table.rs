@@ -5128,6 +5128,31 @@ impl<A: RmAlloc> Table<A> {
         self.touch_video(slot);
     }
 
+    /// Clear eviction eligibility for every handle on this backing. A zero stamp
+    /// survives later touches and a new grant initializes its own stamp.
+    pub(in crate::rmapi) fn keep_in_place(&mut self, gpu: u32, backing: Backing) {
+        if self.video_use.is_empty() {
+            return;
+        }
+        let Some((k0, k1)) = backing_index_key(gpu, backing) else {
+            return;
+        };
+        let clear = |slot: usize| {
+            if slot < self.video_use.len()
+                && self.objects[slot]
+                    .is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing))
+            {
+                self.video_use[slot] = 0;
+            }
+            false // Visit every alias in the bucket.
+        };
+        if self.backing_index.is_active() {
+            self.backing_index.find(k0, k1, clear);
+        } else {
+            (0..self.objects.len()).any(clear);
+        }
+    }
+
     fn forget_promotion(&mut self, matches: impl Fn(usize, OsToken) -> bool) {
         if let Some(i) = self
             .promotions
