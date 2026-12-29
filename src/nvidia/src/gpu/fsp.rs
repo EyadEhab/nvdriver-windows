@@ -494,7 +494,9 @@ impl CotChannel {
         Ok(())
     }
 
-    /// Takes the reply out of channel 0's message queue; `None` while there is none.
+    /// Takes the reply out of channel 0's message queue. Returns `None` while empty.
+    /// The caller must serialize receives. A refill with identical cursors and
+    /// identical response words cannot be distinguished from the original reply.
     pub fn take_reply(&self, io: &mut impl MmioAccess) -> Result<Option<FspReply>, NvStatus> {
         let head = io.read32(self.msgq_head);
         let tail = io.read32(self.msgq_tail);
@@ -507,6 +509,21 @@ impl CotChannel {
             io.write32(self.ememc, EMEMC_AINCR);
             for v in &mut w {
                 *v = io.read32(self.ememd);
+            }
+        }
+        // Recheck the snapshot before acknowledging. A reset or a refill can
+        // change the reply while we read EMEM, even with the same queue offsets.
+        // NV_ERR_INVALID_STATE leaves the replacement available to the caller.
+        let stale = NvStatus(0x40);
+        if io.read32(self.msgq_head) != head || io.read32(self.msgq_tail) != tail {
+            return Err(stale);
+        }
+        if (20..=FSP_CHANNEL_BYTES).contains(&bytes) {
+            io.write32(self.ememc, EMEMC_AINCR);
+            for expected in w {
+                if io.read32(self.ememd) != expected {
+                    return Err(stale);
+                }
             }
         }
         // TAIL = HEAD: the packet was received (TAIL strictly before HEAD).
@@ -816,6 +833,64 @@ mod tests {
             u64::from_le_bytes(pkt[8 + 852..8 + 860].try_into().unwrap()),
             0x2_0000_2000
         );
+    }
+
+    #[test]
+    fn cot_does_not_acknowledge_a_replaced_reply() {
+        struct Refill {
+            io: MockChannel,
+            changed: u32,
+            reads: Cell<usize>,
+        }
+        impl MmioAccess for Refill {
+            fn read32(&self, offset: u32) -> u32 {
+                let value = self.io.read32(offset);
+                if offset == self.changed {
+                    let n = self.reads.get();
+                    self.reads.set(n + 1);
+                    // Change only the last response word on the second EMEM pass.
+                    if n == if offset == self.io.ch.ememd { 9 } else { 1 } {
+                        return value ^ 4;
+                    }
+                }
+                value
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.io.write32(offset, value);
+            }
+        }
+
+        for ch in [FSP_CHANNEL, SEC2_GB20B_CHANNEL] {
+            for changed in [ch.msgq_head, ch.msgq_tail, ch.ememd] {
+                let mut io = MockChannel::new(ch);
+                io.regs.insert(ch.msgq_tail, 16);
+                io.emem = vec![
+                    MCTP_SOM_EOM,
+                    mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE),
+                    1,
+                    0x14,
+                    0,
+                ];
+                let mut refill = Refill {
+                    io,
+                    changed,
+                    reads: Cell::new(0),
+                };
+                assert_eq!(ch.take_reply(&mut refill), Err(NvStatus(0x40)));
+                assert!(!refill.io.order.contains(&ch.msgq_tail));
+                assert!(!refill.io.order.contains(&ch.msgq_head));
+                assert_eq!(
+                    ch.take_reply(&mut refill.io),
+                    Ok(Some(FspReply {
+                        task_id: 1,
+                        command: 0x14,
+                        error: 0
+                    }))
+                );
+                assert_eq!(ch.take_reply(&mut refill.io), Ok(None));
+            }
+        }
     }
 
     #[test]
