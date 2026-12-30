@@ -525,6 +525,11 @@ impl CotChannel {
                     return Err(stale);
                 }
             }
+            // A refill can move either cursor during the second EMEM
+            // pass even when all five response words are unchanged.
+            if io.read32(self.msgq_head) != head || io.read32(self.msgq_tail) != tail {
+                return Err(stale);
+            }
         }
         // TAIL = HEAD: the packet was received (TAIL strictly before HEAD).
         io.write32(self.msgq_tail, head);
@@ -889,6 +894,71 @@ mod tests {
                     }))
                 );
                 assert_eq!(ch.take_reply(&mut refill.io), Ok(None));
+            }
+        }
+    }
+
+    #[test]
+    fn cot_keeps_a_reply_replaced_during_the_second_emem_pass() {
+        use core::cell::RefCell;
+
+        struct Refill {
+            io: RefCell<MockChannel>,
+            cursor: u32,
+            words: Cell<usize>,
+        }
+
+        impl MmioAccess for Refill {
+            fn read32(&self, offset: u32) -> u32 {
+                let mut io = self.io.borrow_mut();
+                let value = io.read32(offset);
+                if offset == io.ch.ememd {
+                    self.words.set(self.words.get() + 1);
+                    // Replace the reply as the last word of the second pass
+                    // is returned. All five response words stay identical.
+                    if self.words.get() == 10 {
+                        *io.regs.get_mut(&self.cursor).unwrap() += 4;
+                    }
+                }
+                value
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.io.get_mut().write32(offset, value);
+            }
+        }
+
+        for ch in [FSP_CHANNEL, SEC2_GB20B_CHANNEL] {
+            for cursor in [ch.msgq_head, ch.msgq_tail] {
+                let mut io = MockChannel::new(ch);
+                // Leave room for either cursor to advance by one word.
+                io.regs.insert(ch.msgq_tail, 20);
+                io.emem = vec![
+                    MCTP_SOM_EOM,
+                    mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE),
+                    1,
+                    0x14,
+                    0,
+                ];
+                let mut refill = Refill {
+                    io: RefCell::new(io),
+                    cursor,
+                    words: Cell::new(0),
+                };
+                assert_eq!(ch.take_reply(&mut refill), Err(NvStatus(0x40)));
+                assert_eq!(refill.words.get(), 10);
+                let mut io = refill.io.into_inner();
+                assert!(!io.order.contains(&ch.msgq_tail));
+                assert!(!io.order.contains(&ch.msgq_head));
+                assert_eq!(
+                    ch.take_reply(&mut io),
+                    Ok(Some(FspReply {
+                        task_id: 1,
+                        command: 0x14,
+                        error: 0
+                    }))
+                );
+                assert_eq!(ch.take_reply(&mut io), Ok(None));
             }
         }
     }
