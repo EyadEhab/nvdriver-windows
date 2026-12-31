@@ -120,8 +120,10 @@ pub trait Gp104VideoContextMemory {
 
     fn forget(&mut self, channel: Self::Channel, engine: u32);
 
-    /// Release partial or complete backing, then destroy its descriptor.
+    /// Release partial or complete backing. Leave the descriptor valid for `destroy`.
     fn free(&mut self, descriptor: Self::Descriptor);
+
+    /// Destroy the descriptor itself after any backing has been released.
     fn destroy(&mut self, descriptor: Self::Descriptor);
 }
 

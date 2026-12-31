@@ -2884,10 +2884,21 @@ impl System {
         pages: OsToken,
         size: u64,
     ) -> Result<DynVec<u64, A>, NvStatus> {
+        /// 16 MiB: the OS holds a lock for each part.
+        const PART: usize = 4096;
+        let count = size / 4096;
         let mut dma = DynVec::new();
-        for i in 0..size / 4096 {
-            if !dma.try_push(os.page_dma(gpu, pages, i)?) {
-                return Err(status::INSUFFICIENT_RESOURCES);
+        if !dma.reserve_total(count as usize) || !(0..count).all(|_| dma.try_push(0)) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        for (part, out) in dma.as_mut_slice().chunks_mut(PART).enumerate() {
+            let first = (part * PART) as u64;
+            // Alone: if the pages have no mapping, this makes it and charges its scatterlist, which a batch leaves out.
+            out[0] = os.page_dma(gpu, pages, first)?;
+            if os.page_dma_batch(gpu, pages, first, out).is_err() {
+                for (page, dma) in (first..).zip(out) {
+                    *dma = os.page_dma(gpu, pages, page)?;
+                }
             }
         }
         if !os.gtt_coherent(gpu, pages) {
@@ -2921,6 +2932,18 @@ impl System {
             shared: false,
             pte_kind,
         }
+    }
+}
+
+/// `memSetSysmemCacheAttrib`: the sysmem cache type is fixed at allocation from the
+/// coherency bits of `NV_MEMORY_ALLOCATION_PARAMS.attr[31:29]` (0 uncached, 1 cached,
+/// 2 write-combined). The NVOS33 mmap flags do not retroactively change it.
+/// `NV_MEMORY_CACHED` is 0, `UNCACHED` 1, `WRITECOMBINED` 2.
+pub fn sysmem_cache(coherency: u32) -> u32 {
+    match coherency {
+        0 => 1,
+        2 => 2,
+        _ => 0,
     }
 }
 
@@ -2962,12 +2985,7 @@ pub fn system_for_geom(
     params.set_physicality(if contiguous { 2 } else { 1 });
     params.offset = 0;
     params.limit = params.size - 1;
-    // memSetSysmemCacheAttrib: NV_MEMORY_CACHED is 0, UNCACHED 1, WRITECOMBINED 2.
-    let cache = match params.coherency() {
-        0 => 1,
-        2 => 2,
-        _ => 0,
-    };
+    let cache = sysmem_cache(params.coherency());
     let request = System {
         size: params.size,
         page,
@@ -3880,6 +3898,16 @@ pub trait OsMemory {
     /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
     /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// [`Self::page_dma`] of the pages from `first` on in one call. It can fail where single calls do not.
+    fn page_dma_batch(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _first: u64,
+        _out: &mut [u64],
+    ) -> Result<(), NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Number of 4 KiB pages of a system-memory allocation, at most `max`; stores their `struct page *` at the
@@ -10261,6 +10289,15 @@ pub fn resolve_mapping_pte_attrs(
     Ok((pte_kind, read_only, volatile))
 }
 
+/// Only DEFAULT in bits 28:27 takes the validated Device override ([S] video_mem.c).
+pub(crate) fn default_physicality(attr: u32, device_override: u32) -> u32 {
+    if attr >> 27 & 3 == 0 {
+        attr | device_override << 27
+    } else {
+        attr
+    }
+}
+
 /// The mapping kind field (16:15) of a system memory mapping: REFLECTED alone is refused;
 /// the result is DIRECT.
 pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
@@ -10326,6 +10363,21 @@ pub(in crate::rmapi) mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
+
+    #[test]
+    fn only_a_default_physicality_takes_the_device_override() {
+        let other = 0x0600_0101;
+        for device_override in 0..4u32 {
+            assert_eq!(
+                default_physicality(other, device_override),
+                other | device_override << 27
+            );
+            for explicit in 1..4u32 {
+                let attr = other | explicit << 27;
+                assert_eq!(default_physicality(attr, device_override), attr);
+            }
+        }
+    }
 
     /// `video_epoch` moves with every change of occupied video memory, on any GPU, and with retired pages; reads,
     /// system and virtual memory leave it alone (RUSD's `pmaMemoryInfo` is written again only when it moves).
