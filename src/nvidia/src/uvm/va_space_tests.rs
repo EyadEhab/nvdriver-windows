@@ -112,6 +112,10 @@ struct Mock {
     tables: usize,
     /// When true, `table` has no memory.
     no_table_memory: bool,
+    /// Optional per-channel token whose `stop_channel` returns `ChannelStop::Unconfirmed`.
+    unconfirmed_stop_channel: Option<u64>,
+    /// `(gpu_va_space, channel)` pairs handed to `keep_channel_on_va_space`.
+    kept_channels: Vec<(u64, u64)>,
     /// The `(GPU VA space, channel)` registrations `add_user_channel` entered in the fault
     /// handler's instance table (not logged), as the kernel's table keeps them: one entry per
     /// channel token, a second insert replacing the first, and a removal taking only the entry
@@ -164,6 +168,8 @@ impl Default for Mock {
             tables: 0,
             no_table_memory: false,
             instance_table: Vec::new(),
+            kept_channels: Vec::new(),
+            unconfirmed_stop_channel: None,
         }
     }
 }
@@ -475,6 +481,23 @@ impl Backend for Mock {
         }
         Ok(())
     }
+    fn reserve_kept_channels(
+        &mut self,
+        _token: u64,
+        _count: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        if self.unavailable == Some("reserve_kept_channels") {
+            return Err(Unavailable("reserve_kept_channels"));
+        }
+        Ok(status::OK)
+    }
+    fn keep_channel_on_va_space(&mut self, token: u64, channel: u64) -> Result<(), Unavailable> {
+        if self.unavailable == Some("keep_channel_on_va_space") {
+            return Err(Unavailable("keep_channel_on_va_space"));
+        }
+        self.kept_channels.push((token, channel));
+        Ok(())
+    }
     fn unmap_external(
         &mut self,
         token: u64,
@@ -642,6 +665,9 @@ impl Backend for Mock {
         self.log.push(format!("stop_channel {channel:x}{suffix}"));
         if self.unavailable == Some("stop_channel") {
             return Err(Unavailable("stop_channel"));
+        }
+        if self.unconfirmed_stop_channel == Some(channel) {
+            return Ok(ChannelStop::Unconfirmed);
         }
         let Some(replies) = self.stop_replies else {
             return Ok(ChannelStop::Stopped);
@@ -13083,4 +13109,115 @@ fn environment_is_limited_to_the_implemented_hmm_steps() {
         );
         assert_eq!((result, block[0]), (0, expected));
     }
+}
+
+#[test]
+fn remove_gpu_va_space_keep_path_releases_confirmed_channel_and_retains_unconfirmed_token() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0, 0),
+        0
+    );
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x61, 0, 0),
+        0
+    );
+    mock.taken();
+    // Channel 0x60 stops cleanly; channel 0x61's stop is unconfirmed.
+    mock.unconfirmed_stop_channel = Some(0x9061);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)],
+        )
+        .0,
+        0
+    );
+    let log = mock.taken();
+    assert!(
+        log.contains(&"keep_gpu_va_space 101".into()),
+        "VA space with an unconfirmed channel must be kept: {log:?}"
+    );
+    assert!(
+        log.contains(&"release_channel 9060".into()),
+        "confirmed-stopped sibling must release its RM token on the keep path: {log:?}"
+    );
+    assert!(
+        !log.contains(&"release_channel 9061".into()),
+        "unconfirmed-stop channel must not be unpinned on the keep path: {log:?}"
+    );
+    assert_eq!(
+        mock.kept_channels,
+        [(0x101, 0x9061)],
+        "unconfirmed-stop channel token must transfer to the kept VA space"
+    );
+}
+
+#[test]
+fn register_channel_releases_token_when_reserve_kept_channels_is_unavailable() {
+    let (mut file, mut mock) = ready();
+    mock.taken();
+    mock.unavailable = Some("reserve_kept_channels");
+    let route = ioctl::route_of(ioctl::UVM_REGISTER_CHANNEL).unwrap();
+    let mut block = vec![0u8; route.size];
+    block[0..16].copy_from_slice(&UUID_A);
+    block[0x14..0x18].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    block[0x18..0x1c].copy_from_slice(&0x60u32.to_le_bytes());
+    let res = file.ioctl(
+        &ENV,
+        &mut mock,
+        ioctl::UVM_REGISTER_CHANNEL,
+        &mut block,
+        MmTarget::NotUvm,
+    );
+    assert!(res.is_err());
+    let log = mock.taken();
+    assert!(
+        log.contains(&"release_channel 9060".into()),
+        "retained channel token must be released on prepare_channel_slot Unavailable: {log:?}"
+    );
+}
+
+#[test]
+fn detach_channel_preserves_record_when_keep_channel_on_va_space_is_unavailable() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x61, 0, 0),
+        0
+    );
+    mock.taken();
+    mock.unconfirmed_stop_channel = Some(0x9061);
+    mock.unavailable = Some("keep_channel_on_va_space");
+    let route = ioctl::route_of(ioctl::UVM_UNREGISTER_GPU_VASPACE).unwrap();
+    let mut block = vec![0u8; route.size];
+    block[0..16].copy_from_slice(&UUID_A);
+    assert!(file
+        .ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &mut block,
+            MmTarget::NotUvm,
+        )
+        .is_err());
+    assert!(
+        mock.kept_channels.is_empty(),
+        "failed handoff must not record a kept channel"
+    );
+    // Retrying teardown after the transient error clears must still find the channel record
+    // and hand off its token cleanly.
+    mock.unavailable = None;
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)],
+        )
+        .0,
+        0
+    );
+    assert_eq!(mock.kept_channels, [(0x101, 0x9061)]);
 }

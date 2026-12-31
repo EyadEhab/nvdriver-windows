@@ -664,6 +664,25 @@ pub trait Backend {
     ) -> Result<(), Unavailable> {
         Ok(())
     }
+    /// Reserves capacity in `gpu_va_space` for up to `count` kept unconfirmed-stop channel
+    /// release tokens so `remove_gpu_va_space` on the keep path cannot OOM and drop RM pin ownership.
+    fn reserve_kept_channels(
+        &mut self,
+        _gpu_va_space: u64,
+        _count: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
+    /// Transfers ownership of an unconfirmed-stop channel's release token to a kept `gpu_va_space`
+    /// so the RM pin stays held while the kept tree may still be walked and is released only when
+    /// the kept tree is later retired.
+    fn keep_channel_on_va_space(
+        &mut self,
+        _gpu_va_space: u64,
+        _channel: u64,
+    ) -> Result<(), Unavailable> {
+        Ok(())
+    }
     /// `uvm_ext_gpu_map_destroy` and the deferred `FreeDupedHandle`.
     /// Returns [`status::NO_MEMORY`], with nothing of `[base, base + length)` unmapped, when a
     /// page-table split for a partial boundary had no memory; any other non-OK status means
@@ -724,6 +743,15 @@ pub trait Backend {
             }
             Err(result) => Ok(result),
         }
+    }
+    /// Optional backend-provided sort for channel resources (descending alignment).
+    /// Returns `true` if the backend sorted `resources`; `false` falls back to insertion sort.
+    fn sort_channel_resources(
+        &mut self,
+        _gpu_va_space: u64,
+        _resources: &mut [ChannelResource],
+    ) -> bool {
+        false
     }
     /// `uvm_user_channel_map_resources` for one buffer: `GetChannelResourcePtes` and the
     /// page-table writes at `va`.
@@ -1145,6 +1173,11 @@ struct Channel {
     /// Start of the VA range of each resource, in the module's sorted order.
     ranges: [u64; MAX_CHANNEL_RESOURCES],
     resource_count: usize,
+    /// True once `Backend::stop_channel` returned `ChannelStop::Unconfirmed` for this channel
+    /// (sticky: a later stop answer still keeps the channel pinned on the keep path).
+    stop_unconfirmed: bool,
+    /// True when this channel's stop was confirmed and it has never had an unconfirmed stop.
+    stop_confirmed: bool,
 }
 
 /// `uvm_va_space_mm_t::state`.
@@ -2361,6 +2394,27 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(self.unstopped_gpus >> gpu & 1 != 0)
     }
 
+    fn record_channel_stop(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        index: usize,
+        stop: ChannelStop,
+    ) -> Result<(), Unavailable> {
+        if stop == ChannelStop::Unconfirmed {
+            if let Some(ch) = self.channels[index].as_mut() {
+                ch.stop_unconfirmed = true;
+                ch.stop_confirmed = false;
+            }
+            self.hold_unstopped(backend, gpu)?;
+        } else if let Some(ch) = self.channels[index].as_mut()
+            && !ch.stop_unconfirmed
+        {
+            ch.stop_confirmed = true;
+        }
+        Ok(())
+    }
+
     /// Stops the channel at `index` if it is in the GPU VA space of `gpu`, and holds that GPU VA space when the stop
     /// is not confirmed ([`Self::hold_unstopped`]).
     fn stop_channel_at(
@@ -2377,10 +2431,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(());
         };
         let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
-        if stop == ChannelStop::Unconfirmed {
-            self.hold_unstopped(backend, gpu)?;
-        }
-        Ok(())
+        self.record_channel_stop(backend, gpu, index, stop)
     }
 
     fn quarantine_gpu_va_space(
@@ -2443,12 +2494,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         let keep = self.unstopped_gpus >> gpu & 1 != 0;
+        let mut all_channels_detached = true;
         for index in 0..self.channels.len() {
             if self.channels[index]
                 .as_ref()
                 .is_some_and(|channel| channel.gpu == gpu)
             {
-                note(self.detach_channel(backend, index, keep));
+                let detached = self.detach_channel(backend, index, keep);
+                if detached.is_err() {
+                    all_channels_detached = false;
+                }
+                note(detached);
             }
         }
         // A kept tree may still be walked: its mappings keep their memory.
@@ -2515,16 +2571,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         let backing_safe = if keep {
-            let kept = backend.keep_gpu_va_space(token);
-            let safe = hold_ok && kept.is_ok();
-            if safe {
-                self.unstopped_gpus &= !(1 << gpu);
+            if !all_channels_detached {
+                // Keep the GPU VA space entry live so a retry or later release can finish
+                // handing off remaining unconfirmed-stop channel tokens without leaking them.
+                false
+            } else {
+                let kept = backend.keep_gpu_va_space(token);
+                let safe = hold_ok && kept.is_ok();
+                if safe {
+                    self.unstopped_gpus &= !(1 << gpu);
+                }
+                note(kept);
+                safe
             }
-            note(kept);
-            safe
-        } else if !all_pins_deferred {
+        } else if !all_pins_deferred || !all_channels_detached {
             // Keep the GPU VA space token live so a retry or later release can finish
-            // transferring the remaining pins and destroy the tree without leaking them.
+            // transferring remaining pins/channels and destroy the tree without leaking them.
             false
         } else {
             let destroyed = backend.destroy_gpu_va_space(token);
@@ -3746,42 +3808,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // alignment. The module sorts with the kernel's sort(); the order it leaves equal
         // alignments in is not reproduced here (insertion sort), which only decides which
         // VA inside the caller's window a buffer receives.
-        let resources = &mut info.resources[..count];
-        for resource in resources.iter_mut() {
-            resource.alignment = resource.alignment.max(resource.page_size);
-            if resource.page_size != 0 {
-                resource.size = resource.size.div_ceil(resource.page_size) * resource.page_size;
+        Self::sort_channel_resources(backend, token, &mut info.resources[..count]);
+        let (slot, mut result) = if result == status::OK {
+            match self.prepare_channel_slot(backend, token, gpu.id, &rm) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    let _ = backend.release_channel(info.token);
+                    return Err(err);
+                }
             }
-        }
-        for sorted in 1..count {
-            let mut position = sorted;
-            while position > 0 && resources[position - 1].alignment < resources[position].alignment
-            {
-                resources.swap(position - 1, position);
-                position -= 1;
-            }
-        }
-        // uvm_register_channel_under_write: no channel after all user channels were stopped.
-        if result == status::OK && self.user_channels_stopped {
-            result = status::INVALID_STATE;
-        }
-        if result == status::OK
-            && self
-                .channels
-                .iter()
-                .flatten()
-                .any(|channel| channel.client == rm.client && channel.object == rm.object)
-        {
-            result = status::INVALID_CHANNEL;
-        }
-        let slot = if self.channels.allocate(backend, || None) {
-            self.channels.iter().position(Option::is_none)
         } else {
-            None
+            (None, result)
         };
-        if result == status::OK && slot.is_none() {
-            result = status::NO_MEMORY;
-        }
         let mut channel = Channel {
             gpu: gpu.id,
             client: rm.client,
@@ -3789,6 +3827,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             token: info.token,
             ranges: [0; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
+            stop_unconfirmed: false,
+            stop_confirmed: false,
         };
         let mut created = [false; MAX_CHANNEL_RESOURCES];
         let mut added = false;
@@ -3826,19 +3866,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             )?;
         }
         if let (true, Some(slot)) = (result == status::OK, slot) {
-            self.channels[slot] = Some(Channel {
-                gpu: channel.gpu,
-                client: channel.client,
-                object: channel.object,
-                token: channel.token,
-                ranges: [0; MAX_CHANNEL_RESOURCES],
-                resource_count: channel.resource_count,
-            });
-            if let Some(dst) = self.channels[slot].as_mut() {
-                for i in 0..channel.resource_count {
-                    dst.ranges[i] = channel.ranges[i];
-                }
-            }
+            self.commit_channel_slot(slot, &channel);
             return Ok(status::OK);
         }
         // Error paths: the instance table entry this attempt made, the range references taken
@@ -3849,6 +3877,94 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.release_channel_ranges(backend, &channel)?;
         backend.release_channel(info.token)?;
         Ok(result)
+    }
+
+    #[inline(never)]
+    fn sort_channel_resources(
+        backend: &mut impl Backend,
+        token: u64,
+        resources: &mut [ChannelResource],
+    ) {
+        for resource in resources.iter_mut() {
+            resource.alignment = resource.alignment.max(resource.page_size);
+            if resource.page_size != 0 {
+                resource.size = resource.size.div_ceil(resource.page_size) * resource.page_size;
+            }
+        }
+        if !backend.sort_channel_resources(token, resources) {
+            for sorted in 1..resources.len() {
+                let mut position = sorted;
+                while position > 0
+                    && resources[position - 1].alignment < resources[position].alignment
+                {
+                    resources.swap(position - 1, position);
+                    position -= 1;
+                }
+            }
+        }
+    }
+
+    /// Out-of-line helper keeping slot/kept-channel preparation off `register_channel`'s stack.
+    #[inline(never)]
+    fn prepare_channel_slot(
+        &mut self,
+        backend: &mut impl Backend,
+        token: u64,
+        gpu_id: u8,
+        rm: &RmUserObject,
+    ) -> Result<(Option<usize>, NvStatus), Unavailable> {
+        // uvm_register_channel_under_write: no channel after all user channels were stopped.
+        if self.user_channels_stopped {
+            return Ok((None, status::INVALID_STATE));
+        }
+        if self
+            .channels
+            .iter()
+            .flatten()
+            .any(|channel| channel.client == rm.client && channel.object == rm.object)
+        {
+            return Ok((None, status::INVALID_CHANNEL));
+        }
+        let slot = if self.channels.allocate(backend, || None) {
+            self.channels.iter().position(Option::is_none)
+        } else {
+            None
+        };
+        let Some(slot) = slot else {
+            return Ok((None, status::NO_MEMORY));
+        };
+        let needed = self
+            .channels
+            .iter()
+            .flatten()
+            .filter(|c| c.gpu == gpu_id)
+            .count()
+            .saturating_add(1);
+        let st = backend.reserve_kept_channels(token, needed)?;
+        if st != status::OK {
+            return Ok((None, st));
+        }
+        Ok((Some(slot), status::OK))
+    }
+
+    /// Out-of-line helper keeping `Option<Channel>` initialization off `register_channel`'s stack.
+    #[inline(never)]
+    fn commit_channel_slot(&mut self, slot: usize, channel: &Channel) {
+        self.channels[slot] = Some(Channel {
+            gpu: channel.gpu,
+            client: channel.client,
+            object: channel.object,
+            token: channel.token,
+            ranges: [0; MAX_CHANNEL_RESOURCES],
+            resource_count: channel.resource_count,
+            stop_unconfirmed: false,
+            stop_confirmed: false,
+        });
+        if let Some(dst) = self.channels[slot].as_mut() {
+            for i in 0..channel.resource_count {
+                dst.ranges[i] = channel.ranges[i];
+            }
+        }
     }
 
     /// Out-of-line helper keeping `bindings` off `register_channel`'s stack frame.
@@ -4000,19 +4116,26 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Drops the channel and its references on its resource ranges. With `keep` (its GPU VA
-    /// space is kept whole, `remove_gpu_va_space`) nothing is unmapped or released.
+    /// space is kept whole, `remove_gpu_va_space`) ranges stay mapped in the kept VA space;
+    /// channels whose own stop was confirmed still release their RM token, while unconfirmed-stop
+    /// channels transfer their token to the kept VA space rather than dropping or unpinning it.
     fn detach_channel(
         &mut self,
         backend: &mut impl Backend,
         index: usize,
         keep: bool,
     ) -> Result<(), Unavailable> {
-        let Some((token, gpu, count)) = self.channels[index]
+        let Some((token, gpu, count, stop_confirmed)) = self.channels[index]
             .as_ref()
-            .map(|c| (c.token, c.gpu, c.resource_count))
+            .map(|c| (c.token, c.gpu, c.resource_count, c.stop_confirmed))
         else {
             return Ok(());
         };
+        if keep && !stop_confirmed {
+            if let Some(va_token) = self.gpu_va_space(gpu) {
+                backend.keep_channel_on_va_space(va_token, token)?;
+            }
+        }
         for slot in 0..count {
             let start = self.channels[index].as_ref().unwrap().ranges[slot];
             let Some(range_idx) = self.find(start) else {
@@ -4039,7 +4162,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         self.channels[index] = None;
-        if keep {
+        if keep && !stop_confirmed {
             return Ok(());
         }
         // a registered channel's GPU VA space outlives it (`remove_gpu_va_space` detaches with
@@ -4076,9 +4199,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let gpu = channel.gpu;
             let stop =
                 backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
-            if stop == ChannelStop::Unconfirmed {
-                self.hold_unstopped(backend, gpu)?;
-            }
+            self.record_channel_stop(backend, gpu, index, stop)?;
             if self.unstopped_gpus >> gpu & 1 != 0 {
                 // The channel, or another one in this GPU VA space, may still run: it stays
                 // registered and mapped until the GPU VA space goes (`remove_gpu_va_space`).
