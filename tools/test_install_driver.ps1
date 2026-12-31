@@ -237,4 +237,58 @@ foreach ($case in @(
     }
 }
 
-Write-Host 'PASS install_driver bind/start, retry, package-binding and absent-GPU tests (22 cases)'
+# 23. Issue #704: unmatched GPU (e.g. RTX 4070 DEV_2786) is refused BEFORE staging or pnputil /install.
+$rtx4070 = $off + @('PCI\VEN_10DE&DEV_2786&SUBSYS_40C61458&REV_A1\4&29C98C66&0&0030')
+$pf = Test-NvInstallPreflight -PresentInstanceIds $rtx4070 -InfText $inf
+Assert-Eq $pf.Action 'RefuseNoMatchingGpu' 'preflight-unmatched-4070-refuse'
+Assert-Eq $pf.MatchedDevices.Count 0 'preflight-unmatched-4070-matched-count'
+Assert-Eq ($pf.UnmatchedNvidia -contains 'VEN_10DE&DEV_2786') $true 'preflight-unmatched-4070-reported'
+
+# 24. -AllowAbsentGpu with only unmatched or no listed GPUs stages without /install (no device restart).
+$pf = Test-NvInstallPreflight -PresentInstanceIds $rtx4070 -InfText $inf -AllowAbsentGpu
+Assert-Eq $pf.Action 'StageOnly' 'preflight-unmatched-4070-allow-absent'
+$pf = Test-NvInstallPreflight -PresentInstanceIds $off -InfText $inf -AllowAbsentGpu
+Assert-Eq $pf.Action 'StageOnly' 'preflight-no-nvidia-allow-absent'
+Assert-Eq $pf.PresentNvidia.Count 0 'preflight-no-nvidia-count'
+
+# 25. No NVIDIA GPUs present without -AllowAbsentGpu refuses cleanly.
+$pf = Test-NvInstallPreflight -PresentInstanceIds $off -InfText $inf
+Assert-Eq $pf.Action 'RefuseNoMatchingGpu' 'preflight-no-nvidia-refuse'
+Assert-Eq $pf.UnmatchedNvidia.Count 0 'preflight-no-nvidia-unmatched-empty'
+
+# 26. Present listed GPU (alone or alongside an unmatched GPU) proceeds to Install.
+$pf = Test-NvInstallPreflight -PresentInstanceIds $on -InfText $inf
+Assert-Eq $pf.Action 'Install' 'preflight-matched-5090'
+Assert-Eq $pf.MatchedDevices.Count 1 'preflight-matched-5090-count'
+$mixed = $rtx4070 + @('PCI\VEN_10DE&DEV_2B85&SUBSYS_41B61458&REV_A1\6&2')
+$pf = Test-NvInstallPreflight -PresentInstanceIds $mixed -InfText $inf -AllowAbsentGpu
+Assert-Eq $pf.Action 'Install' 'preflight-mixed-gpus-still-installs'
+Assert-Eq $pf.MatchedDevices.Count 1 'preflight-mixed-matched-count'
+Assert-Eq ($pf.UnmatchedNvidia -contains 'VEN_10DE&DEV_2786') $true 'preflight-mixed-reports-unmatched'
+
+# 27. Incomplete device inventory fails preflight closed (throws, never stages or installs).
+$pfFailed = $false
+try { Test-NvInstallPreflight -PresentInstanceIds @() -InfText $inf | Out-Null }
+catch { $pfFailed = $_.Exception.Message -like 'Cannot determine GPU presence:*' }
+Assert-Eq $pfFailed $true 'preflight-empty-inventory-throws'
+
+# 28. install_driver.ps1 parses cleanly and runs preflight before BuildFromSource cert creation,
+#     Import-Certificate, and pnputil /add-driver.
+$installerPath = Join-Path $PSScriptRoot 'install_driver.ps1'
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
+Assert-Eq $parseErrors.Count 0 'installer-parses-cleanly'
+$commands = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+$buildPreflightCmd = $commands | Where-Object { $_.GetCommandName() -eq 'Invoke-NvPreflightOrThrow' -and $_.Extent.Text -like '*-TargetInfPath $SourceInf*' } | Select-Object -First 1
+$validateCmd = $commands | Where-Object { $_.Extent.Text -eq '& $Validate' } | Select-Object -First 1
+$certCreateCmd = $commands | Where-Object { $_.GetCommandName() -eq 'New-SelfSignedCertificate' } | Select-Object -First 1
+$pkgPreflightCmd = $commands | Where-Object { $_.GetCommandName() -eq 'Invoke-NvPreflightOrThrow' -and $_.Extent.Text -like '*-TargetInfPath $InfPath*' } | Select-Object -First 1
+$certImportCmd = $commands | Where-Object { $_.GetCommandName() -eq 'Import-Certificate' } | Select-Object -First 1
+$pnpAddCmd = $commands | Where-Object { $_.GetCommandName() -eq 'pnputil' -and $_.Extent.Text -like '* /add-driver *' } | Select-Object -First 1
+Assert-Eq ($null -ne $buildPreflightCmd -and $null -ne $validateCmd -and $null -ne $certCreateCmd) $true 'installer-build-commands-present'
+Assert-Eq ($null -ne $pkgPreflightCmd -and $null -ne $certImportCmd -and $null -ne $pnpAddCmd) $true 'installer-install-commands-present'
+Assert-Eq ($buildPreflightCmd.Extent.StartOffset -lt $validateCmd.Extent.StartOffset -and $validateCmd.Extent.StartOffset -lt $certCreateCmd.Extent.StartOffset) $true 'preflight-before-build-and-cert-creation'
+Assert-Eq ($pkgPreflightCmd.Extent.StartOffset -gt $certCreateCmd.Extent.StartOffset -and $pkgPreflightCmd.Extent.StartOffset -lt $certImportCmd.Extent.StartOffset -and $certImportCmd.Extent.StartOffset -lt $pnpAddCmd.Extent.StartOffset) $true 'preflight-before-cert-import-and-pnputil'
+
+Write-Host 'PASS install_driver bind/start, retry, package-binding, absent-GPU and preflight tests (28 cases)'

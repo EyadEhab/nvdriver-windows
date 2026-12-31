@@ -2748,7 +2748,15 @@ unsafe fn start_runtime(
     let processors = unsafe { crate::nt::KeQueryActiveProcessorCountEx(u16::MAX) };
     let cr4: u64;
     // SAFETY: read only the current processor's OSFXSR state.
-    unsafe { core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nomem,nostack,preserves_flags)) };
+    #[cfg(not(test))]
+    unsafe {
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nomem,nostack,preserves_flags))
+    };
+    // The tests run in user mode, where this read faults.
+    #[cfg(test)]
+    {
+        cr4 = 0x200;
+    }
     let cpu = cpu_sample::capture(processors, cr4 & 0x200 != 0, || {
         let mut frequency = 0i64;
         let ticks = unsafe { crate::nt::KeQueryPerformanceCounter(&mut frequency) };
@@ -3006,6 +3014,8 @@ unsafe fn start_runtime(
             nv_win_core::rmapi::prom_copy::PromMmio::new(&ctx.bar0_map, prom_buf.copy());
         ctx.adapter.probe_vbios_version(&prom_mmio);
         ctx.rm_server
+            .probe_vbios_mobile(ctx.adapter.bar0.size, &prom_mmio);
+        ctx.rm_server
             .probe_vbios_volt_devices(ctx.adapter.bar0.size, &prom_mmio);
         ctx.rm_server
             .probe_vbios_volt_policies(ctx.adapter.bar0.size, &prom_mmio);
@@ -3060,9 +3070,12 @@ unsafe fn start_runtime(
             return status.raw();
         }
         let gsp = unsafe { &mut *ctx.gsp_session };
-        if gsp.ready && gsp.static_info.fb_length != 0 {
-            ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
-            ctx.fb_bytes = gsp.static_info.fb_length;
+        if gsp.ready {
+            ctx.rm_server.set_mobile(gsp.is_mobile());
+            if gsp.static_info.fb_length != 0 {
+                ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+                ctx.fb_bytes = gsp.static_info.fb_length;
+            }
         }
         // PASSIVE_LEVEL, after the internal subdevice has been negotiated
         // and before publishing this adapter to the admin interface.
@@ -9197,6 +9210,82 @@ unsafe fn dxgk_try_i2c_transaction(
     None
 }
 
+/// Dispatches pointer-bearing `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES` (`0x0073_136a`)
+/// at `PASSIVE_LEVEL` for both `RM_CONTROL_INLINE` (`0x0500_002b`) and `RM_CONTROL`
+/// (`0x0500_0024`) escapes, converting to inline V2 (`0x0073_1381`).
+///
+/// Kept `#[inline(never)]` so `dxgk_ddi_escape`'s stack frame does not grow.
+#[inline(never)]
+unsafe fn dxgk_try_set_msa_properties(
+    ctx_ptr: *mut WddmAdapterContext,
+    buf: &mut [u8],
+) -> Option<i32> {
+    use nv_win_core::gpu::gsp_pointer_controls as pointers;
+    if buf.len() < 0x44 || nv_win_core::le::idx::u32(buf, 0) != nv_win_abi::wddm::NVL_ESC_SIGNATURE
+    {
+        return None;
+    }
+    let eid = nv_win_core::le::idx::u32(buf, 0x10);
+    let cmd = nv_win_core::le::idx::u32(buf, 0x38);
+    if cmd != pointers::SET_MSA_PROPERTIES {
+        return None;
+    }
+    let h_client = nv_win_core::le::idx::u32(buf, 0x30);
+    let h_object = nv_win_core::le::idx::u32(buf, 0x34);
+    if eid == 0x0500_002b {
+        let psize = nv_win_core::le::idx::u32(buf, 0x3c) as usize;
+        let params_opt = if psize == pointers::MSA_V1_PARAMS_BYTES
+            && 0x44usize.saturating_add(psize) <= buf.len()
+        {
+            Some(&buf[0x44..0x44 + psize])
+        } else {
+            Some(&[][..])
+        };
+        let rm_st = unsafe {
+            crate::admin::admin_set_msa_properties(
+                ctx_ptr,
+                h_client,
+                h_object,
+                params_opt,
+                |va, dst| crate::nt::copy_from_user(va, dst),
+                |va, src| crate::nt::copy_to_user(va, src),
+            )
+        };
+        buf[0x40..0x44].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    if eid == 0x0500_0024 && buf.len() >= 0x50 {
+        if nv_win_core::le::idx::u32(buf, 0x3c) != 0 {
+            return None;
+        }
+        let params_uptr = nv_win_core::le::idx::u64(buf, 0x40);
+        let psize = nv_win_core::le::idx::u32(buf, 0x48) as usize;
+        let mut pbuf = [0u8; pointers::MSA_V1_PARAMS_BYTES];
+        let params_opt = if psize != pointers::MSA_V1_PARAMS_BYTES {
+            Some(&[][..])
+        } else if unsafe { crate::nt::copy_from_user(params_uptr, &mut pbuf) } {
+            Some(&pbuf[..])
+        } else {
+            None
+        };
+        let rm_st = unsafe {
+            crate::admin::admin_set_msa_properties(
+                ctx_ptr,
+                h_client,
+                h_object,
+                params_opt,
+                |va, dst| crate::nt::copy_from_user(va, dst),
+                |va, src| crate::nt::copy_to_user(va, src),
+            )
+        };
+        buf[0x4c..0x50].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    None
+}
+
 unsafe extern "system" fn dxgk_ddi_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
@@ -9406,6 +9495,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
     // Handle pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`, 0x60 B)
     // via FINN serialization at PASSIVE_LEVEL before raising to DISPATCH_LEVEL (#268).
     if let Some(nt) = unsafe { dxgk_try_i2c_transaction(ctx_ptr, buf) } {
+        return nt;
+    }
+    // Handle pointer-bearing `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES` (`0x0073_136a`, 64 B)
+    // by translating to inline V2 (`0x0073_1381`, 80 B) at PASSIVE_LEVEL.
+    if let Some(nt) = unsafe { dxgk_try_set_msa_properties(ctx_ptr, buf) } {
         return nt;
     }
     // Handle pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`) and

@@ -988,6 +988,11 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     control_info_in(abi::current(), cmd)
 }
 
+/// Whether the method exports `RMCTRL_FLAGS_COPYOUT_ON_ERROR`. Unknown commands have no flags.
+pub fn control_copies_out_on_error(cmd: u32) -> bool {
+    control_info(cmd).is_some_and(|method| method.flags & RMCTRL_COPYOUT_ON_ERROR != 0)
+}
+
 /// [`control_info`] in the tables of `abi`. The synthetic entries are commands the original
 /// answers outside its export tables (the deprecated-command converters); `0x3d0f` is in
 /// the 615.71.09 table itself.
@@ -1046,9 +1051,11 @@ pub fn gsp_host_side_control(cmd: u32) -> bool {
 }
 
 /// The members of [`gsp_host_side_control`], in one place so every route and test iterates the same list.
-pub const GSP_HOST_SIDE_CONTROLS: [u32; 8] = [
+pub const GSP_HOST_SIDE_CONTROLS: [u32; 9] = [
     0x003e_0102,
     0x003e_0103,
+    // [S] The host Device owns the default (g_device_nvoc.c flags 0x9, video_mem.c).
+    super::gpu::CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY,
     0x0080_1401,
     0x0080_1402,
     0x0080_180d,

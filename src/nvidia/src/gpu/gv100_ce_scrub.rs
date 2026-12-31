@@ -5,6 +5,7 @@
 //! `uvm_hal_volta_ce_memcopy`, `uvm_hal_volta_ce_semaphore_release`), `clc3b5.h`,
 //! `clc36f.h`, `clb06f.h`, and `cla06fsubch.h` bit-for-bit.
 
+use super::bar0_poll::is_pri_fault_word;
 use crate::fifo::init::clear_pending_pbdma_interrupts;
 
 /// Fixed hardware subchannel for Copy Engine (`NVA06F_SUBCHANNEL_COPY_ENGINE`, `cla06fsubch.h:30`).
@@ -1303,15 +1304,10 @@ pub trait ScrubCeHw {
     /// fault before W1C-clearing `VALID` instead of erasing an unreported fault.
     fn clear_mmu_fault_status(&mut self) {
         let fstat = self.rd32(REG_MMU_FAULT_STATUS);
-        if fstat != 0 && !is_invalid_pri_word(fstat) {
+        if fstat != 0 && !is_pri_fault_word(fstat) {
             self.wr32(REG_MMU_FAULT_STATUS, 0x8000_0000);
         }
     }
-}
-
-#[inline]
-const fn is_invalid_pri_word(v: u32) -> bool {
-    v == u32::MAX || (v >> 20) == 0xbad
 }
 
 /// Journals `runlist` in `pending_sched_restore_masks_mut()` BEFORE disabling it in
@@ -1322,7 +1318,7 @@ const fn is_invalid_pri_word(v: u32) -> bool {
 pub fn pause_runlist_sched_disable<H: ScrubCeHw>(hw: &mut H, runlist: u32) -> Option<bool> {
     let rl_bit = 1u32 << (runlist & 31);
     let sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if is_invalid_pri_word(sched) {
+    if is_pri_fault_word(sched) {
         return None;
     }
     let hbm_owned = hw.hbm_owns_sched_disable(runlist);
@@ -1347,7 +1343,7 @@ pub fn pause_runlist_sched_disable<H: ScrubCeHw>(hw: &mut H, runlist: u32) -> Op
         return None;
     }
     let disabled_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if is_invalid_pri_word(disabled_sched) || (disabled_sched & rl_bit) == 0 {
+    if is_pri_fault_word(disabled_sched) || (disabled_sched & rl_bit) == 0 {
         return None;
     }
     Some(orig_disabled)
@@ -1363,7 +1359,7 @@ pub fn restore_or_release_sched_bit<H: ScrubCeHw>(
 ) -> bool {
     let rl_bit = 1u32 << (runlist & 31);
     let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if is_invalid_pri_word(cur_sched) {
+    if is_pri_fault_word(cur_sched) {
         return false;
     }
     let restored = if hw.keep_sched_disabled(runlist) {
@@ -1378,7 +1374,7 @@ pub fn restore_or_release_sched_bit<H: ScrubCeHw>(
         };
         if hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, want_sched) {
             let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-            !is_invalid_pri_word(after_sched) && ((after_sched & rl_bit) != 0) == orig_disabled
+            !is_pri_fault_word(after_sched) && ((after_sched & rl_bit) != 0) == orig_disabled
         } else {
             false
         }
@@ -1424,7 +1420,7 @@ pub struct StopOutcome {
 
 fn poll_bit_clear<H: ScrubCeHw>(hw: &mut H, reg: u64, mask: u32, iters: u32) -> bool {
     let v0 = hw.rd32(reg);
-    if is_invalid_pri_word(v0) {
+    if is_pri_fault_word(v0) {
         return false;
     }
     if (v0 & mask) == 0 {
@@ -1432,7 +1428,7 @@ fn poll_bit_clear<H: ScrubCeHw>(hw: &mut H, reg: u64, mask: u32, iters: u32) -> 
     }
     for _ in 0..iters {
         let v = hw.rd32(reg);
-        if is_invalid_pri_word(v) {
+        if is_pri_fault_word(v) {
             return false;
         }
         if (v & mask) == 0 {
@@ -1458,7 +1454,7 @@ pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
         return;
     }
     let intr = hw.rd32(REG_PFIFO_INTR_0);
-    if is_invalid_pri_word(intr) {
+    if is_pri_fault_word(intr) {
         return;
     }
     // Bit 31 stays for the non-stall interrupt, which posts its event. Only a GV100 comes here.
@@ -1467,12 +1463,12 @@ pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
         hw.wr32(REG_PFIFO_INTR_0, intr);
     }
     let rl_evt = hw.rd32(REG_PFIFO_RUNLIST_EVENT);
-    if rl_evt != 0 && !is_invalid_pri_word(rl_evt) {
+    if rl_evt != 0 && !is_pri_fault_word(rl_evt) {
         hw.wr32(REG_PFIFO_RUNLIST_EVENT, rl_evt);
     }
     hw.clear_mmu_fault_status();
     let fid = hw.rd32(REG_PFIFO_INTR_MMU_FAULT_ID);
-    if fid != 0 && !is_invalid_pri_word(fid) {
+    if fid != 0 && !is_pri_fault_word(fid) {
         hw.wr32(REG_PFIFO_INTR_MMU_FAULT_ID, fid);
     }
 }
@@ -1489,7 +1485,7 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     poll_iters: u32,
 ) -> bool {
     let pmc = hw.rd32(REG_PMC_ENABLE);
-    if is_invalid_pri_word(pmc) {
+    if is_pri_fault_word(pmc) {
         return false;
     }
     let rl_bit = 1u32 << (runlist & 31);
@@ -1500,10 +1496,10 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     // 1. If a replayable MMU fault (NV_PMC_INTR_0 bit 9) is pending, cancel globally so
     //    stalled CE/PBDMA/PFIFO pipelines can drain.
     let pmc0 = hw.rd32(REG_PMC_INTR_0);
-    if !is_invalid_pri_word(pmc0) && (pmc0 & 0x200) != 0 {
+    if !is_pri_fault_word(pmc0) && (pmc0 & 0x200) != 0 {
         for _ in 0..poll_iters.min(10_000) {
             let v = hw.rd32(REG_MMU_CTRL);
-            if is_invalid_pri_word(v) || (v & 0x00ff_0000) != 0 {
+            if is_pri_fault_word(v) || (v & 0x00ff_0000) != 0 {
                 break;
             }
             hw.busy_us(1);
@@ -1514,7 +1510,7 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
         hw.wr32(REG_MMU_INVALIDATE, 0x8000_00e3);
         for _ in 0..poll_iters.min(10_000) {
             let v = hw.rd32(REG_MMU_CTRL);
-            if is_invalid_pri_word(v) || (v & 0x8000) != 0 {
+            if is_pri_fault_word(v) || (v & 0x8000) != 0 {
                 break;
             }
             hw.busy_us(1);
@@ -1531,11 +1527,11 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     let ce_reset_ok = if pmc_ce_mask != 0 {
         hw.wr32(REG_PMC_ENABLE, pmc & !pmc_ce_mask);
         let disabled = hw.rd32(REG_PMC_ENABLE);
-        let disable_ok = !is_invalid_pri_word(disabled) && (disabled & pmc_ce_mask) == 0;
+        let disable_ok = !is_pri_fault_word(disabled) && (disabled & pmc_ce_mask) == 0;
         hw.busy_us(20);
         hw.wr32(REG_PMC_ENABLE, pmc | pmc_ce_mask);
         let enabled = hw.rd32(REG_PMC_ENABLE);
-        let enable_ok = !is_invalid_pri_word(enabled) && (enabled & pmc_ce_mask) == pmc_ce_mask;
+        let enable_ok = !is_pri_fault_word(enabled) && (enabled & pmc_ce_mask) == pmc_ce_mask;
         hw.busy_us(20);
         disable_ok && enable_ok
     } else {
@@ -1587,13 +1583,13 @@ pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
 
     // 1. Wait or issue TSG_PREEMPT (0x2634 bit 20). On timeout, run bounded CE/FIFO RC recovery.
     let pre0 = hw.rd32(REG_PFIFO_PREEMPT);
-    let preempt_ok = if is_invalid_pri_word(pre0) {
+    let preempt_ok = if is_pri_fault_word(pre0) {
         false
     } else if (pre0 & (1 << 20)) != 0 {
         poll_bit_clear(hw, REG_PFIFO_PREEMPT, 1 << 20, poll_iters)
     } else if hw.preempt_tsg() {
         let pre1 = hw.rd32(REG_PFIFO_PREEMPT);
-        !is_invalid_pri_word(pre1) && (pre1 & (1 << 20)) == 0
+        !is_pri_fault_word(pre1) && (pre1 & (1 << 20)) == 0
     } else {
         false
     };

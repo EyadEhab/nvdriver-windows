@@ -191,6 +191,12 @@ pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
         && st != crate::rmapi::status::NOT_SUPPORTED.0
 }
 
+/// `rmapiRpcFlags` (+0x14) of a flat `GSP_RM_CONTROL` request: bit 0 (`RMAPI_RPC_FLAGS_COPYOUT_ON_ERROR`) iff the
+/// method is exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (0x800) (580.178.04 `rpc.c:10987`; `_nv054867rm`).
+pub fn control_rpc_flags(cmd: u32) -> u32 {
+    crate::rmapi::server::control_copies_out_on_error(cmd) as u32
+}
+
 /// Transport interface used by [`rpc_large_for`] and [`rpc_large`].
 pub trait LargeRpcIo {
     /// Takes the next RPC sequence.
@@ -1385,6 +1391,20 @@ mod tests {
             NOT_SUPPORTED.0
         ));
         assert!(!control_copies_params_on_error(0x2080_0102, 0x65));
+
+        for cmd in [
+            0x0073_0108,
+            0x0073_1341,
+            0x0073_1343,
+            0x0073_137d,
+            0x0073_1383,
+            0x2080_1238,
+        ] {
+            assert_eq!(control_rpc_flags(cmd), 1, "{cmd:#x}");
+        }
+        for cmd in [0x0073_1360, 0x0073_1362, 0x2080_0102, 0xdead_beef] {
+            assert_eq!(control_rpc_flags(cmd), 0, "{cmd:#x}");
+        }
 
         assert_eq!(nv2080_to_rm_engine_type(0x01), Some(0x01)); // GR0
         assert_eq!(nv2080_to_rm_engine_type(0x13), Some(0x1d)); // NVDEC0

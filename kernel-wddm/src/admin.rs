@@ -381,6 +381,11 @@ pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
     ACTIVE_ADAPTER_CTX.store(ctx, Ordering::SeqCst);
 }
 
+#[cfg(test)]
+pub(crate) fn active_adapter_ctx() -> *mut WddmAdapterContext {
+    ACTIVE_ADAPTER_CTX.load(Ordering::SeqCst)
+}
+
 /// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
 /// Requests already counted keep using it until [`drain_adapter_users`] returns.
 ///
@@ -705,6 +710,112 @@ pub(crate) unsafe fn admin_caps_v1(
         },
         copy_out,
     )
+}
+
+/// Validates `(h_client, h_object)` ownership and translates pointer-bearing
+/// `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES` (`0x0073_136a`, 64 B) into inline
+/// `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_V2` (`0x0073_1381`, 80 B) at `PASSIVE_LEVEL`,
+/// copying the optional 26-byte debug buffer in before acquiring locks and out after
+/// dropping every lock.
+#[inline(never)]
+pub(crate) unsafe fn admin_set_msa_properties(
+    ctx_ptr: *mut WddmAdapterContext,
+    h_client: u32,
+    h_object: u32,
+    params: Option<&[u8]>,
+    copy_in: impl FnOnce(u64, &mut [u8]) -> bool,
+    copy_out: impl FnOnce(u64, &[u8]) -> bool,
+) -> NvStatus {
+    use nv_win_core::gpu::gsp_pointer_controls;
+    use nv_win_core::gpu::gsp_rpc::GspAbiVersion;
+
+    let handle_check = if !ctx_ptr.is_null() {
+        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+        rm_server.check_control_handles(h_client, h_object)
+    } else {
+        let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
+        if srv_ptr.is_null() {
+            Err(NvStatus::INVALID_CLIENT)
+        } else {
+            let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+            let srv = unsafe { &*srv_ptr };
+            srv.check_control_handles(h_client, h_object)
+        }
+    };
+    if let Err(st) = handle_check {
+        return st;
+    }
+    let Some(raw_params) = params else {
+        return NvStatus::INVALID_ARGUMENT;
+    };
+    let st = gsp_pointer_controls::execute_set_msa_properties(
+        raw_params,
+        copy_in,
+        |v2_cmd, v2_params| {
+            if !ctx_ptr.is_null() {
+                let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
+                let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
+                let _gsp_guard = crate::dxgk::GspLockGuard::acquire(unsafe {
+                    &*(&raw const (*ctx_ptr).gsp_lock)
+                });
+                // Brief `state_lock` scope for handle verification only; drop before the
+                // GSP-RM round trip so firmware waits run at PASSIVE_LEVEL under `gsp_lock`
+                // only and never block `dxgk_ddi_dpc_routine` at DISPATCH_LEVEL.
+                {
+                    let _state_guard =
+                        unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                    let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+                    if let Err(st) = rm_server.check_control_handles(h_client, h_object) {
+                        return st.0;
+                    }
+                }
+                let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                if !gsp_ptr.is_null()
+                    && gsp_pointer_controls::forwards_flat(abi, v2_cmd)
+                    && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, v2_cmd)
+                {
+                    let gsp = unsafe { &mut *gsp_ptr };
+                    if gsp.ready {
+                        let mut bar0 = unsafe {
+                            crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map)
+                        };
+                        match gsp.forward_rm_control_live(&mut bar0, v2_cmd, v2_params) {
+                            Ok(st) => return st.0,
+                            Err(st) if gsp.refusal().is_some() || st != NvStatus::NOT_SUPPORTED => {
+                                return st.0;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                let _state_guard =
+                    unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+                if let Err(st) = rm_server.check_control_handles(h_client, h_object) {
+                    return st.0;
+                }
+                rm_server
+                    .dispatch_control_params(identity, h_client, h_object, v2_cmd, v2_params)
+                    .0
+            } else {
+                let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
+                if srv_ptr.is_null() {
+                    NvStatus::INVALID_CLIENT.0
+                } else {
+                    let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+                    let srv = unsafe { &mut *srv_ptr };
+                    if let Err(st) = srv.check_control_handles(h_client, h_object) {
+                        return st.0;
+                    }
+                    srv.dispatch_control_params(None, h_client, h_object, v2_cmd, v2_params)
+                        .0
+                }
+            }
+        },
+        copy_out,
+    );
+    NvStatus(st)
 }
 
 /// Marshals pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`, `I2C_BUFFER_RW`)
@@ -1062,6 +1173,35 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
         }
         req.status = st_i2c.0;
+        let _ = req.encode(&mut buf[payload_off..payload_off + RmControl::SIZE]);
+        buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+            .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        return Ok(total);
+    }
+    // Handle pointer-bearing `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES` (`0x0073_136a`, 64 B)
+    // by translating to inline V2 (`0x0073_1381`, 80 B) at PASSIVE_LEVEL.
+    if req.cmd == nv_win_core::gpu::gsp_pointer_controls::SET_MSA_PROPERTIES && req.flags == 0 {
+        let params_opt = if psize != nv_win_core::gpu::gsp_pointer_controls::MSA_V1_PARAMS_BYTES {
+            Some(&[][..])
+        } else if bounce_raw.is_null() {
+            None
+        } else {
+            Some(unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) })
+        };
+        let st_msa = unsafe {
+            admin_set_msa_properties(
+                ctx_ptr,
+                req.h_client,
+                req.h_object,
+                params_opt,
+                |va, dst| copy_from_user(va, dst),
+                |va, src| copy_to_user(va, src),
+            )
+        };
+        if !bounce_raw.is_null() {
+            unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
+        }
+        req.status = st_msa.0;
         let _ = req.encode(&mut buf[payload_off..payload_off + RmControl::SIZE]);
         buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
             .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());

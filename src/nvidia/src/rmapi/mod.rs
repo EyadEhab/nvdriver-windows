@@ -103,6 +103,7 @@ pub mod providers;
 pub mod r620_translate;
 #[cfg(test)]
 mod replay_tests;
+pub(crate) mod resource_lookup;
 #[cfg(test)]
 mod scrub_glue_tests;
 pub mod server;
@@ -403,6 +404,8 @@ pub struct RmServer {
     vbios_fan_tests_ready: bool,
     vbios_nvdec_caps: Option<[u8; providers::nvdec_caps::TABLE_BYTES]>,
     gm107_rated_khz: Option<u32>,
+    /// Whether this adapter is a mobile GPU (`PDB_PROP_GPU_IS_MOBILE`, `pGpu+0x970 != 0`).
+    mobile: bool,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
@@ -466,6 +469,7 @@ impl RmServer {
             vbios_fan_tests_ready: false,
             vbios_nvdec_caps: None,
             gm107_rated_khz: None,
+            mobile: false,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             heap_owners: [const { None }; MAX_OBJECTS],
@@ -477,6 +481,11 @@ impl RmServer {
     /// firmware `RECOVERY_ACTION` events for host-side `0x2080_01b2` queries (#208).
     pub fn set_recovery_action(&mut self, action: u32) {
         self.recovery_action = action;
+    }
+
+    /// Records whether this adapter is a mobile GPU (`PDB_PROP_GPU_IS_MOBILE`, `pGpu+0x970 != 0`).
+    pub fn set_mobile(&mut self, mobile: bool) {
+        self.mobile = mobile;
     }
 
     /// Initializes a zero-filled `RmServer` in-place with zero stack allocation.
@@ -520,6 +529,7 @@ impl RmServer {
         self.vbios_fan_tests_ready = false;
         self.vbios_nvdec_caps = None;
         self.gm107_rated_khz = None;
+        self.mobile = false;
     }
 
     /// Registers an OS-managed per-PID resident VRAM enumerator (such as the WDDM
@@ -758,6 +768,30 @@ impl RmServer {
         self.vbios_pwr_policy_table.reset();
     }
 
+    /// Decodes the VBIOS `BIT 'i'` v2 mobile flag (`Features` byte `+5`, bit 4 `0x10`)
+    /// from BAR0 PROM (`0x0030_0000`) during adapter start so pre-GSP Maxwell/Pascal laptop
+    /// adapters propagate `mobile` to `0x2080_a618`. Fails closed to `false` on any read/PRI
+    /// fault or missing/malformed `'i'` token.
+    #[inline(never)]
+    pub fn probe_vbios_mobile(
+        &mut self,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        self.mobile = false;
+        if bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            return false;
+        }
+        let mobile = nvml_ctrl::try_read_prom_vbios_is_mobile(true, |addr| {
+            let end = addr.checked_add(4)?;
+            let off = u32::try_from(addr).ok()?;
+            (end <= bar0_size).then(|| mmio.read32(off))
+        })
+        .unwrap_or(false);
+        self.mobile = mobile;
+        mobile
+    }
+
     /// Decodes VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`) from BAR0 PROM
     /// (`0x0030_0000`) during adapter start so `0x2080_8532` serves the decoded table.
     /// Fails closed and resets the cached table on read or format error.
@@ -987,6 +1021,7 @@ impl RmServer {
         self.reset_vbios_fan_tests();
         self.vbios_nvdec_caps = None;
         self.gm107_rated_khz = None;
+        self.mobile = false;
         self.registration.remove();
     }
 
@@ -2312,6 +2347,12 @@ impl RmServer {
                 params,
             );
         }
+        if cmd == ctrl_ext2::CMD_VOLT_B2_B211 {
+            return nvml_ctrl::volt_policies_get_control(
+                (self.vbios_volt_policies.obj_mask != 0).then_some(&self.vbios_volt_policies),
+                params,
+            );
+        }
         if cmd == ctrl_ext2::CMD_VOLT_B2_B213 {
             return nvml_ctrl::volt_rails_get_control(self.vbios_volt_rail_mask, params);
         }
@@ -2364,6 +2405,7 @@ impl RmServer {
         {
             return nvml_ctrl::pmgr_pwr_policy_info_with_vbios(
                 &self.vbios_pwr_policy_table,
+                self.mobile,
                 params,
             );
         }
@@ -9741,13 +9783,20 @@ pub(crate) mod tests {
         }
 
         let mut rom = [0u8; 0x1000];
-        rom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+        // Two BIT tokens: 'P' (v2, size 0x9c, ptr 0x200) and 'i' (v2, size 0x10, ptr 0x300).
+        rom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 2, 0]);
         rom[0x10b] = 0u8.wrapping_sub(rom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
         rom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x9c, 0, 0, 2]);
+        rom[0x112..0x118].copy_from_slice(&[b'i', 2, 0x10, 0, 0, 3]);
         rom[0x22c..0x230].copy_from_slice(&0x0400u32.to_le_bytes());
         // Minimal valid Power Policy Table 2.0: header (31 B), 1 TOTAL_GPU entry (41 B), 0 rels.
+        // Header +14 (`policy_idxs[3]`) points to slot 0 so desktop vs mobile `extPower` binding
+        // is exercised directly through `RmServer::dispatch_control_params`.
         rom[0x400..0x40f]
-            .copy_from_slice(&[0x20, 31, 41, 1, 0, 0, 0, 4, 0, 0, 0xff, 0, 0, 0xff, 0xff]);
+            .copy_from_slice(&[0x20, 31, 41, 1, 0, 0, 0, 4, 0, 0, 0xff, 0, 0, 0xff, 0]);
+        for (i, lim) in [0u32, 75_000, 0, 150_000].into_iter().enumerate() {
+            crate::le::idx::put_u32(&mut rom, 0x400 + 15 + 4 * i, lim);
+        }
         let e = 0x400 + 31;
         rom[e] = 0x01; // class 1 (TOTAL_GPU)
         rom[e + 1] = 2; // chIdx
@@ -9759,6 +9808,9 @@ pub(crate) mod tests {
         }
 
         let mmio = PromMmio(rom);
+        let mut mobile_rom = rom;
+        mobile_rom[0x305] = 0x10; // BIT 'i' v2 Features bit 4 (FEATURE_MOBILE)
+        let mobile_mmio = PromMmio(mobile_rom);
         let mut srv = std::boxed::Box::new(RmServer::new());
         let c = srv
             .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
@@ -9777,6 +9829,7 @@ pub(crate) mod tests {
         );
         assert!(out.iter().all(|&b| b == 0xa5));
 
+        assert!(!srv.probe_vbios_mobile(0x40_0000, &mmio));
         assert!(srv.probe_vbios_pwr_policy_table(0x40_0000, &mmio));
         assert_eq!(
             srv.dispatch_control_params(None, c, s, gpu::CMD_PMGR_PWR_POLICY_GET_INFO, &mut out),
@@ -9786,6 +9839,37 @@ pub(crate) mod tests {
         assert_eq!(crate::le::idx::u32(&out, 0x0004), 0x1);
         assert_eq!(crate::le::idx::u32(&out, 0x0060), 26_500);
         assert_eq!(crate::le::idx::u32(&out, 0x0064), 53_000);
+        // Desktop (`mobile == false`) binds all four extPower slots to `policy_idxs[3]` (0)
+        // and replaces zero limits with `u32::MAX`.
+        for (i, expected_lim) in [u32::MAX, 75_000, u32::MAX, 150_000]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(out[0x215c + i * 8], 0);
+            assert_eq!(crate::le::idx::u32(&out, 0x2160 + i * 8), expected_lim);
+        }
+
+        // Mobile Maxwell/Pascal PROM (`BIT 'i'` +5 bit 4 set) leaves all four extPower slots
+        // unbound (`0xff`) with raw limits.
+        assert!(srv.probe_vbios_mobile(0x40_0000, &mobile_mmio));
+        let mut mobile_out = std::vec![0x5au8; nvml_ctrl::LEN_PMGR_PWR_POLICY_GET_INFO];
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                s,
+                gpu::CMD_PMGR_PWR_POLICY_GET_INFO,
+                &mut mobile_out
+            ),
+            NvStatus::OK
+        );
+        for (i, expected_lim) in [0u32, 75_000, 0, 150_000].into_iter().enumerate() {
+            assert_eq!(mobile_out[0x215c + i * 8], 0xff);
+            assert_eq!(
+                crate::le::idx::u32(&mobile_out, 0x2160 + i * 8),
+                expected_lim
+            );
+        }
 
         let mut idx_out = std::vec![0u8; nvml_ctrl::LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
         idx_out[0] = 1;
@@ -9814,6 +9898,20 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(after_stop.iter().all(|&b| b == 0x55));
+        // Re-probing after `unregister_gpu` starts cleanly as desktop (`mobile == false`).
+        assert!(srv.probe_vbios_pwr_policy_table(0x40_0000, &mmio));
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                s,
+                gpu::CMD_PMGR_PWR_POLICY_GET_INFO,
+                &mut after_stop
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(after_stop[0x215c], 0);
+        assert_eq!(crate::le::idx::u32(&after_stop, 0x2160), u32::MAX);
     }
 
     #[test]
@@ -9946,6 +10044,12 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(out.iter().all(|&b| b == 0xa5));
+        let mut ctrl_out = std::vec![0x3cu8; nvml_ctrl::LEN_VOLT_POLICIES_GET_CONTROL];
+        put_u32(&mut ctrl_out, 4, 1);
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext2::CMD_VOLT_B2_B211, &mut ctrl_out),
+            NvStatus::NOT_SUPPORTED
+        );
 
         assert!(srv.probe_vbios_volt_policies(0x40_0000, &mmio));
         out.fill(0);
@@ -9958,6 +10062,14 @@ pub(crate) mod tests {
         assert_eq!(crate::le::idx::u32(&out, 0x0c), 0x0303);
         assert_eq!(crate::le::idx::u32(&out, 0x10), 0x0100);
         assert_eq!(crate::le::idx::u32(&out, 0x14), 1);
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext2::CMD_VOLT_B2_B211, &mut ctrl_out),
+            NvStatus::OK
+        );
+        assert_eq!(ctrl_out[0], 0xff);
+        assert_eq!(ctrl_out[0x08], 3);
+        assert_eq!(crate::le::idx::u32(&ctrl_out, 0x0c), 0);
+        assert_eq!(crate::le::idx::u32(&ctrl_out, 0x10), 0);
 
         srv.unregister_gpu();
         let mut after_stop = std::vec![0x55u8; len];
@@ -9966,6 +10078,18 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(after_stop.iter().all(|&b| b == 0x55));
+        let mut ctrl_after_stop = std::vec![0x55u8; nvml_ctrl::LEN_VOLT_POLICIES_GET_CONTROL];
+        put_u32(&mut ctrl_after_stop, 4, 1);
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                s,
+                ctrl_ext2::CMD_VOLT_B2_B211,
+                &mut ctrl_after_stop
+            ),
+            NvStatus::NOT_SUPPORTED
+        );
     }
 
     #[test]
