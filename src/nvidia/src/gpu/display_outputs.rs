@@ -14,13 +14,18 @@ use super::rom;
 use super::rom_bit;
 use super::rom_dcb::{
     self, Dcb4xDeviceEntry, DcbConnectorEntry, DcbDeviceType, DcbGpioEntry, DcbI2cEntry,
-    DCB_SIGNATURE,
+    CCB_ACCESS_DP_AUX, CCB_ACCESS_I2C, DCB_SIGNATURE,
 };
 use crate::le;
 use nv_win_abi::NvStatus;
 
 /// Maximum outputs tracked per display head group (matches `NVKMS_MAX_CONNECTORS_PER_DISP`).
 pub const MAX_BOARD_OUTPUTS: usize = 16;
+
+/// CCB index of a DCB output that has no DDC/AUX port.
+const CCB_INDEX_NONE: u8 = 15;
+/// DCB connector type of a virtual (Wi-Fi Display) connector.
+const CONNECTOR_TYPE_WFD: u8 = 0x70;
 
 /// `NV_ERR_BUFFER_TOO_SMALL` (0x02) — DCB contains more outputs than `MAX_BOARD_OUTPUTS`.
 pub const NV_ERR_BUFFER_TOO_SMALL: NvStatus = crate::rmapi::status::BUFFER_TOO_SMALL;
@@ -53,6 +58,15 @@ impl DisplayOutput {
 
     pub const fn is_lvds(&self) -> bool {
         matches!(self.entry.device_type(), Some(DcbDeviceType::Lvds))
+    }
+
+    pub const fn is_crt(&self) -> bool {
+        matches!(self.entry.device_type(), Some(DcbDeviceType::Crt))
+    }
+
+    fn on_wfd_connector(&self) -> bool {
+        self.connector
+            .is_some_and(|c| c.connector_type == CONNECTOR_TYPE_WFD)
     }
 
     pub const fn is_wfd(&self) -> bool {
@@ -224,6 +238,25 @@ pub struct BoardDisplayInfo {
     pub i2c_ports: [Option<DcbI2cEntry>; MAX_BOARD_OUTPUTS],
     /// Indexed by connector hotplug bit `0..7` (`HOTPLUG_A..G`).
     pub hpd_gpios: [HpdGpioPin; 7],
+    /// Display ID (one bit) of each output, or 0 when stock makes no display for it.
+    display_ids: [u32; MAX_BOARD_OUTPUTS],
+}
+
+/// Hands out display IDs as stock 580.178.04 does (`_nv023469rm`): a CRT gets the first free bit
+/// from 0, every other output the first free bit from 8.
+struct DisplayIdAllocator {
+    used: u32,
+}
+
+impl DisplayIdAllocator {
+    /// The next ID for `out`, or 0 when no bit is left.
+    fn next(&mut self, out: &DisplayOutput) -> u32 {
+        let first = if out.is_crt() { 0 } else { 8 };
+        let free = !self.used & (u32::MAX << first);
+        let id = free.isolate_lowest_one();
+        self.used |= id;
+        id
+    }
 }
 
 impl BoardDisplayInfo {
@@ -237,6 +270,7 @@ impl BoardDisplayInfo {
                 pin: 0,
                 active_low: false,
             }; 7],
+            display_ids: [0; MAX_BOARD_OUTPUTS],
         }
     }
 
@@ -250,6 +284,7 @@ impl BoardDisplayInfo {
         while i < MAX_BOARD_OUTPUTS {
             self.outputs.outputs[i] = None;
             self.i2c_ports[i] = None;
+            self.display_ids[i] = 0;
             i += 1;
         }
         let mut g = 0usize;
@@ -263,41 +298,103 @@ impl BoardDisplayInfo {
         }
     }
 
-    /// Bitmask of all enumerated display IDs (`1 << i` for `i in 0..output_count()`).
-    pub const fn supported_display_mask(&self) -> u32 {
-        let count = self.outputs.output_count();
-        if count == 0 {
-            0
-        } else if count >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << count) - 1
+    /// Gives every output its display ID in the order of stock 580.178.04 (`_nv021849rm`). `ports` has
+    /// a bit for each CCB port that stock goes over.
+    ///
+    /// 1. Outputs without a CCB port (index 15), in DCB order. Without any, CRTs not counted, the
+    ///    LVDS outputs come here.
+    /// 2. The other outputs port by port, in DCB order within a port, but not external DP outputs. A
+    ///    virtual output with a port takes its bit here too: stock does not look at its connector.
+    /// 3. External DP outputs, port by port. (Stock then gives each virtual output on a WFD connector
+    ///    a new ID, which changes nothing for the others.)
+    ///
+    /// Virtual outputs, and outputs with location 1, take an ID but get no display (`_nv021797rm`).
+    /// Stock can still drop a notebook panel at run time (`_nv060138rm`, with ACPI).
+    fn assign_display_ids(&mut self, ports: u16) {
+        let mut ids = DisplayIdAllocator { used: 0 };
+        let outputs = &self.outputs.outputs[..self.outputs.count];
+        let assigned = &mut self.display_ids;
+        // An external WFD output is not looked at (`_nv021802rm`).
+        let live = |out: &DisplayOutput| !(out.is_wfd() && out.entry.location == 1);
+
+        let mut only_crt = true;
+        for (id, out) in assigned.iter_mut().zip(outputs.iter().flatten()) {
+            if live(out)
+                && out.entry.i2c_port == CCB_INDEX_NONE
+                && !out.on_wfd_connector()
+                && matches!(out.entry.dev_type, 0 | 2 | 3 | 6 | 7 | 8)
+            {
+                *id = ids.next(out);
+                only_crt &= out.is_crt();
+            }
         }
+        if only_crt {
+            for (id, out) in assigned.iter_mut().zip(outputs.iter().flatten()) {
+                if out.is_lvds() || out.entry.dev_type == 7 {
+                    *id = ids.next(out);
+                }
+            }
+        }
+        for external_dp in [false, true] {
+            for port in (0..CCB_INDEX_NONE).filter(|port| ports >> port & 1 != 0) {
+                for (id, out) in assigned.iter_mut().zip(outputs.iter().flatten()) {
+                    if !live(out) || out.entry.i2c_port != port {
+                        continue;
+                    }
+                    let here = match out.device_type() {
+                        Some(DcbDeviceType::Dp) => (out.entry.location != 0) == external_dp,
+                        Some(DcbDeviceType::Crt | DcbDeviceType::Tmds | DcbDeviceType::Wfd) => {
+                            !external_dp
+                        }
+                        Some(DcbDeviceType::Lvds) => !external_dp && *id == 0,
+                        _ => false,
+                    };
+                    if here {
+                        *id = ids.next(out);
+                    }
+                }
+            }
+        }
+        for (id, out) in assigned.iter_mut().zip(outputs.iter().flatten()) {
+            if out.is_wfd() || out.entry.location == 1 {
+                *id = 0;
+            }
+        }
+    }
+
+    /// Display ID (one bit) of output `idx`, or `None` when stock makes no display for it.
+    pub fn display_id_for_output(&self, idx: usize) -> Option<u32> {
+        self.display_ids.get(idx).copied().filter(|&id| id != 0)
+    }
+
+    /// Display IDs of the outputs that `pick` accepts.
+    fn display_mask(&self, pick: impl Fn(usize) -> bool) -> u32 {
+        self.display_ids
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| pick(idx))
+            .fold(0, |mask, (_, &id)| mask | id)
+    }
+
+    /// Bitmask of the display IDs of this board.
+    pub fn supported_display_mask(&self) -> u32 {
+        self.display_mask(|_| true)
     }
 
     /// Bitmask of enumerated displays with a valid DDC/AUX port in DCB.
     pub fn ddc_display_mask(&self) -> u32 {
-        let mut mask = 0u32;
-        let mut i = 0usize;
-        while i < self.outputs.output_count() {
-            if self.aux_port_for_output(i).is_some() || self.pmgr_i2c_port_for_output(i).is_some() {
-                mask |= 1u32 << i;
-            }
-            i += 1;
-        }
-        mask
+        self.display_mask(|i| {
+            self.aux_port_for_output(i).is_some() || self.pmgr_i2c_port_for_output(i).is_some()
+        })
     }
 
     /// Resolves a single-bit `display_id` to `(output_index, DisplayOutput)`.
-    pub const fn output_for_dpy_id(&self, display_id: u32) -> Option<(usize, DisplayOutput)> {
-        if display_id == 0 || (display_id & (display_id - 1)) != 0 {
+    pub fn output_for_dpy_id(&self, display_id: u32) -> Option<(usize, DisplayOutput)> {
+        if !display_id.is_power_of_two() {
             return None;
         }
-        let idx = display_id.trailing_zeros() as usize;
-        match self.outputs.get(idx) {
-            Some(out) => Some((idx, out)),
-            None => None,
-        }
+        let idx = self.display_ids.iter().position(|&id| id == display_id)?;
+        self.outputs.get(idx).map(|out| (idx, out))
     }
 
     fn has_ccb_table(&self) -> bool {
@@ -375,15 +472,7 @@ impl BoardDisplayInfo {
 
     /// Bitmask of display IDs mapped to physical DP AUX `port`.
     pub fn dpy_mask_for_aux_port(&self, port: u8) -> u32 {
-        let mut mask = 0u32;
-        let mut i = 0usize;
-        while i < self.outputs.output_count() {
-            if self.aux_port_for_output(i) == Some(port) {
-                mask |= 1u32 << i;
-            }
-            i += 1;
-        }
-        mask
+        self.display_mask(|i| self.aux_port_for_output(i) == Some(port))
     }
 
     /// Returns the SOR protocol code (`SOR_PROTOCOL_*`) for output `idx`.
@@ -423,19 +512,9 @@ impl BoardDisplayInfo {
         (idx as u8).min(5)
     }
 
-    /// Returns the bitmask of outputs flagged as boot devices in DCB 4.x.
+    /// Returns the display IDs of outputs flagged as boot devices in DCB 4.x.
     pub fn boot_display_mask(&self) -> u32 {
-        let mut mask = 0u32;
-        let mut i = 0usize;
-        while i < self.outputs.output_count() {
-            if let Some(out) = self.outputs.get(i) {
-                if out.entry.boot_device {
-                    mask |= 1u32 << i;
-                }
-            }
-            i += 1;
-        }
-        mask
+        self.display_mask(|i| self.outputs.get(i).is_some_and(|out| out.entry.boot_device))
     }
 }
 
@@ -561,6 +640,9 @@ where
         }
     }
 
+    // CCB ports that stock goes over for display IDs: all of a CCB 4.1 table, but only the I2C and
+    // AUX ones of a CCB 4.0 table.
+    let mut id_ports = 0u16;
     // Parse I2C / CCB table (`i2c_ptr`), dispatching on CCB version (4.0 legacy vs 4.1).
     if i2c_ptr != 0 {
         if i2c_ptr < 0x40 || !rom_bit::table_extent_fits(DCB_ROM_LIMIT, i2c_ptr, 4, 0, 0) {
@@ -586,6 +668,10 @@ where
                 let entry = DcbI2cEntry::decode_for_version(ver, raw);
                 if !entry.is_unused() {
                     info.i2c_ports[i] = Some(entry);
+                }
+                if entry.ccb_v41 || matches!(entry.access_type, CCB_ACCESS_I2C | CCB_ACCESS_DP_AUX)
+                {
+                    id_ports |= 1 << i;
                 }
                 i += 1;
             }
@@ -681,6 +767,7 @@ where
         i += 1;
     }
     info.outputs.distinct_connectors = seen_conn_mask.count_ones() as usize;
+    info.assign_display_ids(id_ports);
     Some(())
 }
 
@@ -765,6 +852,7 @@ fn parse_connector_table(
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use crate::gpu::chip_arch::ArchFamily;
     use crate::gpu::display::DisplayProfile;
@@ -1164,7 +1252,8 @@ mod tests {
         assert!(!info.ccb_present);
         assert_eq!(info.aux_port_for_output(0), Some(0));
         assert_eq!(info.pmgr_i2c_port_for_output(0), Some(0));
-        assert_eq!(info.ddc_display_mask(), 1);
+        // No CCB table: no port is numbered, so no output gets a display ID.
+        assert_eq!(info.ddc_display_mask(), 0);
 
         let ccb_disabled: [u8; 4] = [0x00, 4, 0, 4];
         let img_dis_ccb = build_rom(Some((160, &ccb_disabled)), None);
@@ -1175,7 +1264,8 @@ mod tests {
         assert!(!info.ccb_present);
         assert_eq!(info.aux_port_for_output(0), Some(0));
         assert_eq!(info.pmgr_i2c_port_for_output(0), Some(0));
-        assert_eq!(info.ddc_display_mask(), 1);
+        // Disabled CCB: no port is numbered, so no output gets a display ID.
+        assert_eq!(info.ddc_display_mask(), 0);
 
         // 3. GPIO table header guard: reject unsupported `(ver, gsz)` pairs (`0x41/4`, `0x40/5`,
         //    `0x40/6`, `0x42/6`) and accept valid `(0x40, 4)` and `(0x41, 5..=6)`.
@@ -1205,6 +1295,128 @@ mod tests {
             );
             assert_eq!(info.outputs.output_count(), 1);
         }
+    }
+
+    /// The connector, the kind (DCB type) and the display ID of each output, in ID order.
+    fn by_display_id(info: &BoardDisplayInfo) -> std::vec::Vec<(u32, u8, u8)> {
+        let mut out: std::vec::Vec<_> = (0..info.outputs.output_count())
+            .filter_map(|i| {
+                let entry = info.outputs.get(i)?.entry;
+                let id = info.display_id_for_output(i)?;
+                assert_eq!(info.output_for_dpy_id(id).unwrap().0, i);
+                Some((id, entry.connector_index, entry.dev_type))
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn prom_rd32(rom: &[u8]) -> impl FnMut(u64) -> u32 + '_ {
+        move |addr: u64| {
+            let off = addr.checked_sub(PROM_BASE).unwrap_or(u64::MAX) as usize;
+            if off + 4 <= rom.len() {
+                u32::from_le_bytes([rom[off], rom[off + 1], rom[off + 2], rom[off + 3]])
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Stock 580.178.04 display ID numbering rules on synthetic DCB/CCB tables.
+    #[test]
+    fn display_ids_of_changed_tables_match_stock() {
+        const CRT: u8 = 0;
+        const TMDS: u8 = 2;
+        const LVDS: u8 = 3;
+        const DP: u8 = 6;
+        const CCB: [u32; 15] = [
+            0x500_0080,
+            0x500_0081,
+            0x500_0082,
+            0xff00_0000,
+            0xff00_0000,
+            0x500_0015,
+            0x500_0186,
+            0x500_0387,
+            0x500_0588,
+            0x500_0789,
+            0x600_0d00,
+            0x600_0f01,
+            0x600_1102,
+            0x600_1303,
+            0xff00_0000,
+        ];
+        let ids = |ccb: Option<(u8, u32)>, entries: &[u32]| {
+            const CCB_AT: usize = 0x180;
+            let words: std::vec::Vec<_> = entries.iter().map(|&path| (path, 0x10)).collect();
+            let mut img = make_dcb41_image(&words, &[0x1046, 0x1_0146, 0x2_0246]);
+            img[..2].copy_from_slice(&[0x55, 0xaa]);
+            img[0x36] = 64;
+            if let Some((version, port0)) = ccb {
+                img[64 + 4..64 + 6].copy_from_slice(&(CCB_AT as u16).to_le_bytes());
+                img[CCB_AT..CCB_AT + 4].copy_from_slice(&[version, 4, CCB.len() as u8, 4]);
+                for (i, word) in CCB.into_iter().enumerate() {
+                    let word = if i == 0 { port0 } else { word };
+                    img[CCB_AT + 4 + 4 * i..][..4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            by_display_id(&read_prom_dcb_board_info(prom_rd32(&img)).expect("valid DCB"))
+        };
+        let v40 = Some((0x40, CCB[0]));
+        // An output without a port comes before the others.
+        assert_eq!(
+            ids(v40, &[0x200_0f00, 0x101_1f12, 0x202_2ff2]),
+            [(0x1, 0, CRT), (0x100, 2, TMDS), (0x200, 1, TMDS)]
+        );
+        // A panel comes first when only a CRT, or nothing, has no port ...
+        for crt in [0x200_0f00, 0x200_0ff0] {
+            assert_eq!(
+                ids(v40, &[crt, 0x101_1f12, 0x202_2f63]),
+                [(0x1, 0, CRT), (0x100, 2, LVDS), (0x200, 1, TMDS)]
+            );
+        }
+        // ... and in port order when another output has none.
+        assert_eq!(
+            ids(
+                v40,
+                &[0x200_0ff6, 0x200_0f62, 0x801_1fc6, 0x801_1f83, 0x102_2fd6, 0x102_2f92]
+            ),
+            [
+                (0x100, 0, DP),
+                (0x200, 0, TMDS),
+                (0x400, 1, LVDS),
+                (0x800, 2, TMDS),
+                (0x1000, 1, DP),
+                (0x2000, 2, DP)
+            ]
+        );
+        // External DP comes after all ports.
+        assert_eq!(
+            ids(
+                v40,
+                &[0x220_0fa6, 0x200_0f62, 0x801_1fc6, 0x801_1f82, 0x102_2fd6, 0x102_2f92]
+            ),
+            [
+                (0x100, 0, TMDS),
+                (0x200, 1, TMDS),
+                (0x400, 2, TMDS),
+                (0x800, 1, DP),
+                (0x1000, 2, DP),
+                (0x2000, 0, DP)
+            ]
+        );
+        // An unused CCB 4.0 port gives its output no display, an unused CCB 4.1 port does.
+        let desktop = [0x200_0f00, 0x101_1f12, 0x202_2f62];
+        assert_eq!(
+            ids(Some((0x40, 0xffff_ffff)), &desktop),
+            [(0x100, 1, TMDS), (0x200, 2, TMDS)]
+        );
+        assert_eq!(
+            ids(Some((0x41, 0x3ff)), &desktop),
+            [(0x1, 0, CRT), (0x100, 1, TMDS), (0x200, 2, TMDS)]
+        );
+        // Without a CCB table no output has a display.
+        assert_eq!(ids(None, &desktop), []);
     }
 
     #[test]
