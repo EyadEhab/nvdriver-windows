@@ -3014,6 +3014,8 @@ unsafe fn start_runtime(
             nv_win_core::rmapi::prom_copy::PromMmio::new(&ctx.bar0_map, prom_buf.copy());
         ctx.adapter.probe_vbios_version(&prom_mmio);
         ctx.rm_server
+            .probe_vbios_mobile(ctx.adapter.bar0.size, &prom_mmio);
+        ctx.rm_server
             .probe_vbios_volt_devices(ctx.adapter.bar0.size, &prom_mmio);
         ctx.rm_server
             .probe_vbios_volt_policies(ctx.adapter.bar0.size, &prom_mmio);
@@ -3068,9 +3070,12 @@ unsafe fn start_runtime(
             return status.raw();
         }
         let gsp = unsafe { &mut *ctx.gsp_session };
-        if gsp.ready && gsp.static_info.fb_length != 0 {
-            ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
-            ctx.fb_bytes = gsp.static_info.fb_length;
+        if gsp.ready {
+            ctx.rm_server.set_mobile(gsp.is_mobile());
+            if gsp.static_info.fb_length != 0 {
+                ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+                ctx.fb_bytes = gsp.static_info.fb_length;
+            }
         }
         // PASSIVE_LEVEL, after the internal subdevice has been negotiated
         // and before publishing this adapter to the admin interface.
