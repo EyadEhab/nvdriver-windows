@@ -9,6 +9,8 @@
 //! words and the notification record. Runlist entries are `fifo::single_channel_runlist`
 //! (the 16-byte formats of fifo.md 3.4); no schedule is in the record yet.
 use crate::fifo::{self, RamfcParameters, RunlistChannel};
+use crate::gpu::legacy_hal::chip::ChipId;
+use crate::gpu::legacy_hal::mmu_v1::{self, PdeAperture};
 use crate::mmu::Aperture;
 use crate::rmapi::channel::{ContextBuffer, Instance, PageDir, MAX_SUBCONTEXTS};
 use crate::rmapi::status;
@@ -79,6 +81,46 @@ impl PdbWords {
             lo,
             hi: (directory.address >> 32) as u32,
         }
+    }
+
+    /// `gmmuInstBlkInitPdb_GM10X` (`_nv040835rm`) / `gmmuInstBlkInitPdb_GM20X` (`_nv040836rm`)
+    /// and `_nv040839rm` (40-bit VA limit at `+0x208`): delegates encoding to
+    /// [`mmu_v1::encode_inst_pdb`], setting bit 11 (`PDB_BIG_PAGE_64K`) only on Maxwell Gen2
+    /// (`GM20x`) when `big_page_64k` is true, with no `PDB_VER2` or fault-replay bits. Rejects
+    /// physical PDB addresses `>= 1 << 40` or misaligned to 4 KiB rather than silently truncating.
+    pub fn new_v1(
+        chip: ChipId,
+        directory: &PageDir,
+        big_page_64k: bool,
+        va_limit: u64,
+    ) -> Result<(Self, u64), NvStatus> {
+        if directory.address >= (1u64 << 40) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        if directory.address & 0xfff != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let aperture = if directory.sysmem {
+            PdeAperture::SysMemCoh
+        } else {
+            PdeAperture::VideoMemory
+        };
+        let encoded = mmu_v1::encode_inst_pdb(
+            chip,
+            directory.address,
+            aperture,
+            directory.sysmem,
+            big_page_64k,
+            0,
+            va_limit,
+        );
+        Ok((
+            Self {
+                lo: encoded.word_200,
+                hi: encoded.word_204,
+            },
+            encoded.va_limit_208,
+        ))
     }
 }
 
@@ -228,6 +270,77 @@ pub fn ramfc_from_parameters(
     emit_ramfc_words(|offset| words.word(offset), parameters, sink)
 }
 
+/// Pre-Volta RAMFC variant for architectures with legacy 8-byte runlists:
+/// - [`PreVoltaRamfc::Maxwell`] (`GM107`–`GM206`, `0xb06f`): stock `_nv027966rm` is a no-op, so
+///   RAMFC `+0xf4` is not written even when `flag_3f9` / `privileged` is set.
+/// - [`PreVoltaRamfc::Pascal`] (`GP100`–`GP108`, `0xc06f`): stock `_nv027965rm` writes
+///   `+0xf4 = 0x100` when `flag_3f9` / `privileged` is set (else `0`), without Volta's `0x1000`
+///   PBENTRY trap bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreVoltaRamfc {
+    Maxwell,
+    Pascal,
+}
+
+/// Pre-Volta (Maxwell `0xb06f` & Pascal `0xc06f`) RAMFC slot image matching stock 580.178.04:
+/// `0x30 = fifo::acquire_word(*parameters)` (`0x7fff_f902` when timeout is disabled),
+/// Pascal-only `0xf4 = 0x100` when `flag_3f9` / privileged else `0` (omitted on Maxwell per
+/// `_nv027966rm`) — never setting Volta's `0x1000` bit, which arms Pascal's PBDMA `PBENTRY`
+/// trap — leaving `0xac`/`0xb8`/`0xfc` at `0` and omitting Volta-only `0x218` (VEID) and
+/// `0x220`/`0x224` (fault method buffer). Returns `(slots, len)` where `len` is `10` on Maxwell
+/// and `11` on Pascal.
+pub fn ramfc_pre_volta_slots(
+    parameters: &RamfcParameters,
+    layout: PreVoltaRamfc,
+) -> Result<([(u32, u32); 11], usize), NvStatus> {
+    if parameters.channel_id >= 4096
+        || parameters.default_device >= 32
+        || !parameters.gpfifo_entries.is_power_of_two()
+    {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if parameters.gpfifo_va >= (1u64 << 40) {
+        return Err(status::INVALID_ADDRESS);
+    }
+    let mask = if parameters.device_mask == 0 {
+        1u32 << parameters.default_device
+    } else {
+        parameters.device_mask
+    };
+    let gp_base_hi = ((parameters.gpfifo_va >> 32) as u32 & 0xff)
+        | (parameters.gpfifo_entries.trailing_zeros() << 16);
+    let slots = [
+        (0x10, 0xface),
+        (0x30, crate::fifo::acquire_word(*parameters)),
+        (0x48, parameters.gpfifo_va as u32),
+        (0x4c, gp_base_hi),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0000 | (mask & 0xfff)),
+        (0x9c, 0x100),
+        (0xe4, if parameters.privileged { 0x20 } else { 0 }),
+        (0xe8, u32::from(parameters.channel_id)),
+        (0xf8, 0x1000_3080),
+        (0xf4, if parameters.flag_3f9 { 0x100 } else { 0 }),
+    ];
+    let len = match layout {
+        PreVoltaRamfc::Maxwell => 10,
+        PreVoltaRamfc::Pascal => 11,
+    };
+    Ok((slots, len))
+}
+
+/// Emits [`ramfc_pre_volta_slots`] through `sink` for a pre-Volta (`0xb06f`/`0xc06f`) channel.
+pub fn ramfc_words_pre_volta(
+    parameters: &RamfcParameters,
+    layout: PreVoltaRamfc,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    match ramfc_pre_volta_slots(parameters, layout) {
+        Ok((slots, len)) => sink(Op::Write(&slots[..len])),
+        Err(err) => err,
+    }
+}
+
 /// TSG header of a runlist: type, timeslice, number of channel entries, group id.
 pub fn runlist_header(timeout: u8, scale: u8, length: u32, group: u32) -> [u32; 4] {
     [
@@ -308,4 +421,109 @@ pub fn context_buffer_total(buffers: &[ContextBuffer]) -> u64 {
         });
     }
     total
+}
+
+#[cfg(test)]
+mod mmu_v1_tests {
+    use super::*;
+
+    #[test]
+    fn pdb_words_v1_delegates_to_legacy_hal_for_gm10x_and_gm20x() {
+        let dir = PageDir {
+            address: 0x34_5678_9000,
+            entries: 0,
+            sysmem: false,
+        };
+        let (gm107, limit_107) =
+            PdbWords::new_v1(ChipId::Gm107, &dir, true, 0x0001_ffff_ffff_ffff).unwrap();
+        assert_eq!(gm107.lo, 0x5678_9000);
+        assert_eq!(gm107.hi, 0x34);
+        assert_eq!(limit_107, 0x00ff_ffff_ffff);
+
+        let dir_sys = PageDir {
+            address: 0x34_5678_9000,
+            entries: 0,
+            sysmem: true,
+        };
+        let (gm200_64k, limit_200) =
+            PdbWords::new_v1(ChipId::Gm200, &dir_sys, true, 0x00ff_1234_5000).unwrap();
+        assert_eq!(
+            gm200_64k.lo,
+            0x5678_9000 | PDB_BIG_PAGE_64K | PDB_TARGET_SYS_COHERENT | PDB_VOLATILE
+        );
+        assert_eq!(gm200_64k.hi, 0x34);
+        assert_eq!(limit_200, 0x00ff_1234_5fff);
+
+        let (gm200_128k, _) =
+            PdbWords::new_v1(ChipId::Gm200, &dir_sys, false, 0x00ff_ffff_ffff).unwrap();
+        assert_eq!(
+            gm200_128k.lo,
+            0x5678_9000 | PDB_TARGET_SYS_COHERENT | PDB_VOLATILE
+        );
+    }
+
+    #[test]
+    fn pdb_words_v1_rejects_above_40_bit_and_unaligned() {
+        let too_high = PageDir {
+            address: 1u64 << 40,
+            entries: 0,
+            sysmem: false,
+        };
+        assert_eq!(
+            PdbWords::new_v1(ChipId::Gm107, &too_high, false, 0x00ff_ffff_ffff),
+            Err(status::INVALID_ADDRESS)
+        );
+        let unaligned = PageDir {
+            address: 0x34_5678_9001,
+            entries: 0,
+            sysmem: false,
+        };
+        assert_eq!(
+            PdbWords::new_v1(ChipId::Gm107, &unaligned, false, 0x00ff_ffff_ffff),
+            Err(status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn ramfc_pre_volta_rejects_gpfifo_va_above_40_bit() {
+        let base = RamfcParameters {
+            gpfifo_va: 0x00ff_ffff_f000,
+            gpfifo_entries: 128,
+            channel_id: 3,
+            veid: 0,
+            default_device: 0,
+            device_mask: 0,
+            privileged: false,
+            flag_3f9: false,
+            engine_mode_84c: None,
+            method_buffer: None,
+            acquire_timeout_enabled: false,
+            acquire_timeout_ms: 0,
+        };
+        for layout in [PreVoltaRamfc::Maxwell, PreVoltaRamfc::Pascal] {
+            let (slots, len) = ramfc_pre_volta_slots(&base, layout).expect("max 40-bit VA");
+            let gp_lo = slots[..len].iter().find(|&&(o, _)| o == 0x48).unwrap().1;
+            let gp_hi = slots[..len].iter().find(|&&(o, _)| o == 0x4c).unwrap().1;
+            assert_eq!(gp_lo, 0xffff_f000);
+            assert_eq!(gp_hi & 0xff, 0xff);
+
+            for bad_va in [1u64 << 40, 0x100_0000_1000, u64::MAX] {
+                let mut bad = base;
+                bad.gpfifo_va = bad_va;
+                assert_eq!(
+                    ramfc_pre_volta_slots(&bad, layout),
+                    Err(status::INVALID_ADDRESS)
+                );
+                let mut called = false;
+                assert_eq!(
+                    ramfc_words_pre_volta(&bad, layout, &mut |_| {
+                        called = true;
+                        status::OK
+                    }),
+                    status::INVALID_ADDRESS
+                );
+                assert!(!called);
+            }
+        }
+    }
 }
