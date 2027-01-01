@@ -335,7 +335,7 @@ fn scrub_fault_on_last_poll_stops_before_init() {
     let list = sw_nonctx(&[0x40_80a0, 7]);
     for failed in [FECS_DMACTL, GPCCS_DMACTL] {
         let mut fake = Fake::new(&P100_A);
-        fake.registers.insert(FECS_DMACTL, FALCON_DMACTL_SCRUBBING);
+        fake.registers.insert(failed, FALCON_DMACTL_SCRUBBING);
         fake.fault_at = Some((failed, MAX_POLLS as usize, 0xbadf_1100));
         assert_eq!(run(&mut fake, GR_BIT, &list, true), Err(TIMEOUT));
         assert_eq!(fake.ops.last(), Some(&Op::Read(failed)));
